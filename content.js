@@ -14,7 +14,13 @@
     '.bili-live-card',
     '.video-card',
     '.video-page-card-small',
-    '.video-card-ad-small'
+    '.video-card-ad-small',
+    '.rank-item',
+    '.bili-dyn-card-video',
+    '.bili-dyn-card-ugc',
+    '.fav-video-card',
+    '.small-item',
+    'a[href*="live.bilibili.com/"]'
   ].join(',');
   const STATS_SKIP_SELECTOR = [
     '.bili-video-card__stats--left',
@@ -45,6 +51,13 @@
   const SCAN_DELAY_MS = 140;
   const COMMENT_SCAN_DELAY_MS = 180;
   const COMMENT_RECHECK_MS = 1500;
+  const TOP_LEFT_BADGE_SELECTOR = [
+    '.badge .floor-title',
+    '.floor-title',
+    '.bili-video-card__badge',
+    '.bili-cover-card__badge',
+    '.bili-video-card__info--badge'
+  ].join(',');
 
   let state = SF.normalizeState(null);
   let stateReady = false;
@@ -100,6 +113,37 @@
         labels.push(label);
       }
     };
+  }
+
+  function extractTopLeftBadge(card) {
+    for (const element of card.querySelectorAll(TOP_LEFT_BADGE_SELECTOR)) {
+      const text = cleanText(element.textContent);
+      if (text) return text;
+    }
+    return '';
+  }
+
+  function isLiveCard(card, badge) {
+    if (card.matches('.bili-live-card')) return true;
+    if (SF.isLiveTypeLabel(badge)) return true;
+    if (card.querySelector('.living, .bili-live-card__info--living, .bili-live-card__stats--area')) {
+      return true;
+    }
+    return Boolean(card.querySelector('a[href*="live.bilibili.com"]'));
+  }
+
+  function formatLiveTypes(labels) {
+    const types = [];
+    const seen = new Set();
+    for (const label of labels) {
+      const tag = SF.makeLiveTypeTag(label);
+      if (!tag) continue;
+      const key = SF.normalizeTag(tag);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      types.push(tag);
+    }
+    return types;
   }
 
   function parseFirstCount(element) {
@@ -170,6 +214,8 @@
 
   function extractBiliVideoCard(card, now) {
     if (!card.querySelector('.bili-video-card__wrap')) return null;
+    const badge = extractTopLeftBadge(card);
+    const live = isLiveCard(card, badge);
 
     // Newer Bilibili card markup (seen on space pages, rolling out elsewhere):
     // .bili-cover-card uses its own stats and tag row.
@@ -200,11 +246,14 @@
       for (const tagElement of card.querySelectorAll('.bili-cover-card__tag')) {
         coverCollector.add(cleanText(tagElement.textContent));
       }
-      if (!coverDuration && coverCollector.labels.length === 0) return null;
+      if (badge && !live) coverCollector.add(badge);
+      const coverTypes = live ? formatLiveTypes(coverCollector.labels) : coverCollector.labels;
+      if (!coverDuration && coverTypes.length === 0 && !live) return null;
       return {
         isVideo: Boolean(coverDuration),
+        live,
         views: coverViews,
-        types: coverCollector.labels,
+        types: coverTypes,
         publishedAt: coverPublishedAt
       };
     }
@@ -227,12 +276,15 @@
       collector.add('广告');
     }
 
-    if (!duration && collector.labels.length === 0) return null;
+    if (badge && !live) collector.add(badge);
+    const types = live ? formatLiveTypes(collector.labels) : collector.labels;
+    if (!duration && types.length === 0 && !live) return null;
 
     return {
       isVideo: Boolean(duration),
+      live,
       views: parseFirstCount(statsElement.querySelector('.bili-video-card__stats--left .bili-video-card__stats--item')),
-      types: collector.labels,
+      types,
       publishedAt: extractPublishedAt(card, now)
     };
   }
@@ -240,21 +292,23 @@
   function extractFloorCard(card, now) {
     const collector = createTypeCollector();
     let duration = '';
-
-    const titleElement = card.querySelector('.floor-title');
-    if (titleElement) collector.add(cleanText(titleElement.textContent));
+    const badge = extractTopLeftBadge(card);
+    const live = isLiveCard(card, badge);
 
     const statsElement = card.querySelector('.bili-video-card__stats');
     collectStatsLabels(statsElement, collector, (label) => {
       if (!duration) duration = label;
     });
+    if (badge && !live) collector.add(badge);
+    const types = live ? formatLiveTypes(collector.labels) : collector.labels;
 
-    if (!duration && collector.labels.length === 0) return null;
+    if (!duration && types.length === 0 && !live) return null;
 
     return {
       isVideo: Boolean(duration),
+      live,
       views: parseFirstCount(statsElement && statsElement.querySelector('.bili-video-card__stats--left .bili-video-card__stats--item')),
-      types: collector.labels,
+      types,
       publishedAt: extractPublishedAt(card, now)
     };
   }
@@ -270,8 +324,66 @@
       const fullText = cleanText(element.textContent);
       if (fullText) collector.add(fullText);
     }
-    if (collector.labels.length === 0) return null;
-    return { isVideo: false, views: null, types: collector.labels, publishedAt: null };
+    const badge = extractTopLeftBadge(card);
+    if (badge && !SF.isLiveTypeLabel(badge)) collector.add(badge);
+    return {
+      isVideo: false,
+      live: true,
+      views: null,
+      types: formatLiveTypes(collector.labels),
+      publishedAt: null
+    };
+  }
+
+  function isLiveRoomCardAnchor(card) {
+    if (!card.matches('a[href]')) return false;
+    if (card.closest('.bili-video-card, .floor-single-card, .bili-live-card, .video-card, .video-page-card-small, .video-card-ad-small')) {
+      return false;
+    }
+    let url;
+    try {
+      url = new URL(card.getAttribute('href'), location.href);
+    } catch (error) {
+      return false;
+    }
+    if (url.protocol !== 'https:' || url.hostname !== 'live.bilibili.com') return false;
+    return /^\/\d+\/?$/.test(url.pathname);
+  }
+
+  /**
+   * live.bilibili.com renders room cards as bare <a> elements without a stable
+   * card class. The live area name sits in the bottom overlay next to the
+   * viewer count, for example 流放之路 / 虚拟男V / 主机游戏.
+   */
+  function extractLiveRoomCard(card) {
+    if (!isLiveRoomCardAnchor(card)) return null;
+    const collector = createTypeCollector();
+    let foundArea = false;
+    for (const span of card.querySelectorAll('[class*="bottom-8px"] > span')) {
+      const text = cleanText(span.textContent);
+      if (!text) continue;
+      foundArea = true;
+      collector.add(text);
+    }
+    if (!foundArea) {
+      for (const span of card.querySelectorAll('span')) {
+        if (span.children.length > 0) continue;
+        if (span.getAttribute('class')) continue;
+        if (span.closest('[title], svg')) continue;
+        const text = cleanText(span.textContent);
+        if (!text) continue;
+        if (SF.isDurationLabel(text) || SF.isPublishTimeLabel(text)) continue;
+        if (SF.parseCount(text) !== null) continue;
+        collector.add(text);
+      }
+    }
+    return {
+      isVideo: false,
+      live: true,
+      views: null,
+      types: formatLiveTypes(collector.labels),
+      publishedAt: null
+    };
   }
 
   /**
@@ -304,6 +416,94 @@
   function extractRelatedAdCard(card) {
     if (!card.querySelector('.ad-report')) return null;
     return { isVideo: false, views: null, types: ['广告'], publishedAt: null };
+  }
+
+  /**
+   * Ranking pages (for example /v/popular/rank/all) use a plain
+   * <li class="rank-item"> card instead of the home feed classes.
+   */
+  function extractRankCard(card, now) {
+    if (!card.matches('.rank-item')) return null;
+    if (!card.querySelector('a[href*="/video/"]')) return null;
+    let views = null;
+    for (const box of card.querySelectorAll('.detail-state .data-box')) {
+      const count = SF.parseCount(cleanText(box.textContent));
+      if (count !== null) {
+        views = count;
+        break;
+      }
+    }
+    return {
+      isVideo: true,
+      live: false,
+      views,
+      types: [],
+      publishedAt: extractPublishedAt(card, now)
+    };
+  }
+
+  /**
+   * Dynamic feed video cards. Newer dynamic posts use .bili-dyn-card-video
+   * anchors; forwarded or embedded videos use .bili-dyn-card-ugc blocks.
+   */
+  function extractDynVideoCard(card, now) {
+    if (card.matches('.bili-dyn-card-video')) {
+      if (!card.querySelector('.bili-dyn-card-video__cover') && !card.matches('a[href]')) {
+        return null;
+      }
+      const statItem = card.querySelector('.bili-dyn-card-video__stat__item');
+      return {
+        isVideo: true,
+        live: false,
+        views: parseFirstCount(statItem),
+        types: [],
+        publishedAt: extractPublishedAt(card, now)
+      };
+    }
+    if (card.matches('.bili-dyn-card-ugc')) {
+      const statItem = card.querySelector(
+        '.bili-dyn-card-ugc__detail__stat .bili-dyn-card-video__stat__item'
+      );
+      return {
+        isVideo: true,
+        live: false,
+        views: parseFirstCount(statItem),
+        types: [],
+        publishedAt: extractPublishedAt(card, now)
+      };
+    }
+    return null;
+  }
+
+  /**
+   * Older favorites / space layouts that predate the shared bili-video-card
+   * component. They still expose a video link, cover and optional stats.
+   */
+  function extractLegacyCard(card, now) {
+    if (!card.matches('.fav-video-card, .small-item')) return null;
+    if (card.querySelector('.bili-video-card, .video-card, .floor-single-card, .bili-live-card, .video-page-card-small, .rank-item, .bili-dyn-card-video, .bili-dyn-card-ugc')) {
+      return null;
+    }
+    const link = card.querySelector('a[href*="/video/"]');
+    if (!link) return null;
+    if (!card.querySelector('img, picture, .cover, [class*="cover"]')) return null;
+    let views = null;
+    for (const selector of ['.play-text', '.play', '.video-stat', '.meta']) {
+      const element = card.querySelector(selector);
+      if (!element) continue;
+      const count = SF.parseCount(cleanText(element.textContent));
+      if (count !== null) {
+        views = count;
+        break;
+      }
+    }
+    return {
+      isVideo: true,
+      live: false,
+      views,
+      types: [],
+      publishedAt: extractPublishedAt(card, now)
+    };
   }
 
   function extractCardAuthor(card) {
@@ -379,9 +579,14 @@
     else if (card.matches('.video-page-card-small')) info = extractRelatedVideoCard(card, now);
     else if (card.matches('.video-card-ad-small')) info = extractRelatedAdCard(card);
     else if (card.matches('.video-card')) info = extractPopularVideoCard(card, now);
+    else if (card.matches('.rank-item')) info = extractRankCard(card, now);
+    else if (card.matches('.bili-dyn-card-video, .bili-dyn-card-ugc')) info = extractDynVideoCard(card, now);
+    else if (card.matches('.fav-video-card, .small-item')) info = extractLegacyCard(card, now);
+    else if (card.matches('a[href*="live.bilibili.com/"]')) info = extractLiveRoomCard(card);
     if (!info) return null;
     info.bvid = extractCardBvid(card);
     info.author = extractCardAuthor(card);
+    info.live = Boolean(info.live);
     return info;
   }
 
@@ -389,8 +594,25 @@
     // Bilibili wraps cards in dedicated grid / flex items on several pages:
     // .feed-card on the home feed, .video-list-item in search results. Hiding
     // only the inner card would leave an empty cell behind.
-    const item = card.closest('.feed-card, .video-list-item, .upload-video-card');
+    const item = card.closest(
+      '.feed-card, .video-list-item, .upload-video-card, .history-card, .video-list__item, .bili-dyn-list__item, .fav-video-card, .small-item'
+    );
     if (item) return item;
+
+    // live.bilibili.com room cards are bare <a> elements inside a dedicated
+    // sized item wrapper (there is no card class to target).
+    if (card.matches('a[href*="live.bilibili.com/"]')) {
+      const parent = card.parentElement;
+      if (
+        parent
+        && parent !== document.body
+        && parent !== document.documentElement
+        && parent.children.length === 1
+        && parent.querySelectorAll(CARD_SELECTOR).length <= 1
+      ) {
+        return parent;
+      }
+    }
 
     // Fallback for layouts without one of the known wrappers: if the card is
     // directly inside a multi-item grid/flex container, the card itself is the
@@ -413,6 +635,9 @@
 
   function getHideReason(info, heatScore) {
     if (!state.enabled) return null;
+    if (info.live && state.blockAllLive) {
+      return { reason: 'type', tag: SF.LIVE_TYPE_GROUP };
+    }
     for (const type of info.types) {
       if (SF.isNonBlockableType(type)) continue;
       const key = SF.normalizeTag(type);
@@ -425,7 +650,6 @@
       if (
         state.comboTopPercent < SF.MAX_COMBO_TOP_PERCENT &&
         profile.ready &&
-        profile.sampleCount >= SF.MIN_COMBO_SAMPLES &&
         Number.isFinite(profile.threshold) &&
         Number.isFinite(heatScore) &&
         heatScore < profile.threshold
@@ -871,7 +1095,6 @@
       state.comboEnabled &&
       state.comboTopPercent < SF.MAX_COMBO_TOP_PERCENT &&
       state.comboProfile.ready &&
-      state.comboProfile.sampleCount >= SF.MIN_COMBO_SAMPLES &&
       Number.isFinite(state.comboProfile.threshold)
     ) {
       comboEvaluator = getHeatEvaluator();
@@ -945,9 +1168,11 @@
       previous.comboEnabled !== next.comboEnabled ||
       previous.comboTopPercent !== next.comboTopPercent ||
       previous.comboWindowDays !== next.comboWindowDays ||
+      previous.comboMinSamples !== next.comboMinSamples ||
       previous.comboFormula !== next.comboFormula ||
       previous.comboProfile.ready !== next.comboProfile.ready ||
       previous.comboProfile.threshold !== next.comboProfile.threshold ||
+      previous.blockAllLive !== next.blockAllLive ||
       !sameBlockedSet(previous.blockedTags, next.blockedTags);
     const commentChanged =
       !stateReady ||
@@ -1040,8 +1265,19 @@
       updateState(response.state);
     })
     .catch(() => {
-      chrome.storage.local.get(STORAGE_KEY)
-        .then((result) => updateState(result[STORAGE_KEY]))
+      chrome.storage.local.get([STORAGE_KEY, SF.COMMENT_KEYWORDS_KEY])
+        .then((result) => {
+          const stored = result[STORAGE_KEY];
+          const backup = result[SF.COMMENT_KEYWORDS_KEY];
+          if (stored && Array.isArray(backup) && backup.length > 0) {
+            const current = Array.isArray(stored.commentKeywords) ? stored.commentKeywords : [];
+            if (current.length === 0) {
+              updateState({ ...stored, commentKeywords: backup });
+              return;
+            }
+          }
+          updateState(stored);
+        })
         .catch(() => updateState(null));
     });
 })();

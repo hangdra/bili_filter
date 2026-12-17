@@ -10,6 +10,7 @@
     masterStatusText: byId('masterStatusText'),
     offBanner: byId('offBanner'),
     totalBlocked: byId('totalBlocked'),
+    todayBlocked: byId('todayBlocked'),
     recentBlocked: byId('recentBlocked'),
     totalCommentBlocked: byId('totalCommentBlocked'),
     reasonCombo: byId('reasonCombo'),
@@ -46,6 +47,12 @@
     comboReferenceNote: byId('comboReferenceNote'),
     comboReferenceGrid: byId('comboReferenceGrid'),
     comboWindowMaxLabel: byId('comboWindowMaxLabel'),
+    comboMinSamplesInput: byId('comboMinSamplesInput'),
+    comboMinSamplesError: byId('comboMinSamplesError'),
+    comboDailyBrowse: byId('comboDailyBrowse'),
+    comboDailyBrowseTotal: byId('comboDailyBrowseTotal'),
+    comboDailyBrowseList: byId('comboDailyBrowseList'),
+    comboDailyBrowseEmpty: byId('comboDailyBrowseEmpty'),
     comboExport: byId('comboExport'),
     comboImport: byId('comboImport'),
     comboClear: byId('comboClear'),
@@ -109,6 +116,8 @@
   let comboPendingValue = null;
   let comboWindowTimer = 0;
   let comboWindowPendingValue = null;
+  let comboMinSamplesTimer = 0;
+  let comboMinSamplesPendingValue = null;
   let formulaDirty = false;
   let formulaSaving = false;
   let importing = false;
@@ -117,7 +126,13 @@
   let renderedTagKey = '';
   let renderedCommentKey = '';
   let referenceSignature = '';
+  let dailyBrowseStore = null;
+  let dailyBrowseStoreLoaded = false;
+  let dailyBrowseSignature = '';
+  let dailyBrowseRefreshToken = 0;
   let commentBusy = false;
+  let liveMenuOpen = false;
+  let liveMenuCloseTimer = 0;
 
   // ---------------------------------------------------------------------------
   // Shared UI helpers
@@ -166,6 +181,11 @@
     els.comboFormulaError.hidden = !message;
   }
 
+  function setComboMinSamplesError(message) {
+    els.comboMinSamplesError.textContent = message || '';
+    els.comboMinSamplesError.hidden = !message;
+  }
+
   function setRetentionError(message) {
     els.retentionError.textContent = message || '';
     els.retentionError.hidden = !message;
@@ -184,10 +204,12 @@
 
   function renderStats() {
     const stats = state.stats;
+    const now = Date.now();
     els.totalBlocked.textContent = SF.formatNumber(stats.totalBlocked);
+    els.todayBlocked.textContent = SF.formatNumber(SF.countTodayBlocks(stats, now));
     els.totalCommentBlocked.textContent = SF.formatNumber(stats.commentBlocked || 0);
     els.recentBlocked.textContent = SF.formatNumber(
-      SF.countRecentBlocks(stats, Date.now(), SF.RECENT_BLOCK_DAYS)
+      SF.countRecentBlocks(stats, now, SF.RECENT_BLOCK_DAYS)
     );
 
     const byReason = stats.byReason;
@@ -327,18 +349,22 @@
   function renderComboSamples() {
     const profile = state.comboProfile;
     const count = Math.max(0, Number(profile.sampleCount) || 0);
-    const target = SF.MIN_COMBO_SAMPLES;
+    const target = state.comboMinSamples;
     els.comboSampleWindow.textContent = String(state.comboWindowDays);
     els.comboSampleCount.textContent = SF.formatNumber(count) + ' / ' + SF.formatNumber(target);
     els.comboSampleCount.classList.toggle('is-ready', profile.ready);
     els.comboSampleProgress.classList.toggle('is-ready', profile.ready);
     els.comboSampleProgress.setAttribute('aria-valuemax', String(target));
     els.comboSampleProgress.setAttribute('aria-valuenow', String(Math.min(count, target)));
-    els.comboSampleBar.style.width = (Math.min(100, (count / target) * 100)).toFixed(1) + '%';
+    const ratio = target > 0 ? count / target : (count > 0 ? 1 : 0);
+    els.comboSampleBar.style.width = (Math.min(1, ratio) * 100).toFixed(1) + '%';
     if (profile.ready) {
       els.comboSampleHint.textContent = state.comboTopPercent >= SF.MAX_COMBO_TOP_PERCENT
         ? '样本已达标；滑块为 100%，组合屏蔽自身不隐藏。'
-        : '样本已达标；当前阈值热度 ' + formatHeat(profile.threshold) + '。';
+        : '样本已达标（门槛 ' + SF.formatNumber(target) + ' 条）；当前阈值热度 '
+          + formatHeat(profile.threshold) + '。';
+    } else if (target <= 0) {
+      els.comboSampleHint.textContent = '门槛为 0 条；当前窗口还没有可用样本，记录到视频样本后即可计算阈值并生效。';
     } else {
       const remain = Math.max(0, target - count);
       els.comboSampleHint.textContent = '还差 ' + SF.formatNumber(remain) + ' 条；达到 '
@@ -360,8 +386,14 @@
       return;
     }
     if (!profile.ready) {
+      if (state.comboMinSamples <= 0) {
+        els.comboPreview.textContent = '暂无可计算的历史样本，组合屏蔽暂不生效';
+        els.comboPreviewSub.textContent = '近 ' + state.comboWindowDays
+          + ' 天还没有可用样本；记录到视频样本后即可计算阈值。';
+        return;
+      }
       els.comboPreview.textContent = '样本不足，组合屏蔽暂不生效';
-      const remain = Math.max(0, SF.MIN_COMBO_SAMPLES - profile.sampleCount);
+      const remain = Math.max(0, state.comboMinSamples - profile.sampleCount);
       els.comboPreviewSub.textContent = '近 ' + state.comboWindowDays + ' 天还需 '
         + SF.formatNumber(remain) + ' 条；其他独立规则不受影响。';
       return;
@@ -381,7 +413,9 @@
       : null;
     let note;
     if (!available) {
-      note = '样本达到 ' + SF.formatNumber(SF.MIN_COMBO_SAMPLES) + ' 后显示';
+      note = state.comboMinSamples > 0
+        ? '样本达到 ' + SF.formatNumber(state.comboMinSamples) + ' 后显示'
+        : '记录到样本后显示';
     } else if (allPass) {
       note = '当前为 100%，组合屏蔽自身不隐藏';
     } else {
@@ -427,9 +461,92 @@
     els.comboReferenceGrid.replaceChildren(...tiles);
   }
 
+  function formatDailyBrowseDate(dateKey) {
+    const parts = String(dateKey).split('-');
+    const month = Number(parts[1]);
+    const day = Number(parts[2]);
+    if (!Number.isFinite(month) || !Number.isFinite(day)) return dateKey;
+    return month + '月' + day + '日';
+  }
+
+  function createDailyBrowseItem(entry, todayKey) {
+    const item = document.createElement('div');
+    item.className = 'daily-browse-item' + (entry.dateKey === todayKey ? ' is-today' : '');
+    item.dataset.date = entry.dateKey;
+    item.title = entry.dateKey + ' 浏览了 ' + SF.formatNumber(entry.count) + ' 个视频';
+
+    const date = document.createElement('span');
+    date.className = 'daily-browse-date';
+    date.textContent = formatDailyBrowseDate(entry.dateKey);
+    if (entry.dateKey === todayKey) {
+      const badge = document.createElement('em');
+      badge.className = 'daily-browse-today';
+      badge.textContent = '今天';
+      date.append(badge);
+    }
+
+    const value = document.createElement('div');
+    value.className = 'daily-browse-value';
+    const count = document.createElement('strong');
+    count.textContent = SF.formatNumber(entry.count);
+    const unit = document.createElement('span');
+    unit.textContent = '个视频';
+    value.append(count, unit);
+
+    item.append(date, value);
+    return item;
+  }
+
+  /**
+   * Render one DIV per recent day that has data. The counts come straight from
+   * the local history sample store, so they keep updating while Bilibili tabs
+   * record new video cards.
+   */
+  function renderDailyBrowse(now) {
+    if (!dailyBrowseStoreLoaded) return;
+    const nowNumber = Number(now);
+    const nowMs = Number.isFinite(nowNumber) && nowNumber > 0 ? nowNumber : Date.now();
+    const items = SF.getRecentDailyBrowseCounts(dailyBrowseStore, nowMs, SF.DAILY_BROWSE_DAYS);
+    const todayKey = SF.localDateKey(nowMs);
+    const signature = JSON.stringify([todayKey, items]);
+    if (signature === dailyBrowseSignature) return;
+    dailyBrowseSignature = signature;
+
+    const total = items.reduce((sum, entry) => sum + entry.count, 0);
+    els.comboDailyBrowseTotal.replaceChildren();
+    if (items.length > 0) {
+      const strong = document.createElement('strong');
+      strong.textContent = SF.formatNumber(total);
+      els.comboDailyBrowseTotal.append('共 ', strong, ' 个视频');
+    }
+    els.comboDailyBrowseTotal.hidden = items.length === 0;
+    els.comboDailyBrowseList.replaceChildren(
+      ...items.map((entry) => createDailyBrowseItem(entry, todayKey))
+    );
+    els.comboDailyBrowseList.hidden = items.length === 0;
+    els.comboDailyBrowseEmpty.hidden = items.length > 0;
+  }
+
+  async function loadDailyBrowse() {
+    const token = ++dailyBrowseRefreshToken;
+    try {
+      const result = await chrome.storage.local.get(SF.VIDEO_SAMPLES_KEY);
+      if (token !== dailyBrowseRefreshToken) return;
+      dailyBrowseStore = result[SF.VIDEO_SAMPLES_KEY] || null;
+    } catch (error) {
+      if (token !== dailyBrowseRefreshToken) return;
+      dailyBrowseStore = null;
+    }
+    dailyBrowseStoreLoaded = true;
+    dailyBrowseSignature = '';
+    renderDailyBrowse();
+  }
+
   function syncComboControl() {
     const maxWindowDays = getComboWindowMaxDays();
     els.comboWindowDays.max = String(maxWindowDays);
+    els.comboMinSamplesInput.min = String(SF.MIN_COMBO_MIN_SAMPLES);
+    els.comboMinSamplesInput.max = String(SF.MAX_COMBO_MIN_SAMPLES);
     if (els.comboWindowMaxLabel) els.comboWindowMaxLabel.textContent = maxWindowDays + ' 天';
     if (comboWindowPendingValue !== null && comboWindowPendingValue > maxWindowDays) {
       comboWindowPendingValue = maxWindowDays;
@@ -450,6 +567,12 @@
     if (comboWindowPendingValue === null) {
       els.comboWindowDays.value = String(state.comboWindowDays);
       updateComboWindowLabel(state.comboWindowDays);
+    }
+    if (
+      comboMinSamplesPendingValue === null
+      && document.activeElement !== els.comboMinSamplesInput
+    ) {
+      els.comboMinSamplesInput.value = String(state.comboMinSamples);
     }
     renderComboSummary();
     renderComboReference();
@@ -559,6 +682,78 @@
     saveComboWindowDays();
   }
 
+  function validateComboMinSamples(rawValue) {
+    const text = String(rawValue === null || rawValue === undefined ? '' : rawValue).trim();
+    if (!text) return { error: '请输入启用组合屏蔽所需的样本数' };
+    if (/^-/.test(text)) return { error: '样本数不能小于 0' };
+    if (!/^\d+$/.test(text)) return { error: '样本数必须是整数' };
+    const value = Number(text);
+    if (!Number.isSafeInteger(value)) {
+      return { error: '数字过大，请输入不超过 ' + SF.formatNumber(SF.MAX_COMBO_MIN_SAMPLES) + ' 的整数' };
+    }
+    return { value };
+  }
+
+  async function saveComboMinSamples() {
+    window.clearTimeout(comboMinSamplesTimer);
+    comboMinSamplesTimer = 0;
+    if (comboMinSamplesPendingValue === null) return;
+
+    const value = comboMinSamplesPendingValue;
+    if (value === state.comboMinSamples) {
+      comboMinSamplesPendingValue = null;
+      setComboMinSamplesError('');
+      syncComboControl();
+      return;
+    }
+
+    try {
+      const response = await request({ type: 'setComboMinSamples', minSamples: value });
+      state = SF.normalizeState(response.state);
+      if (comboMinSamplesPendingValue === value) comboMinSamplesPendingValue = null;
+      setComboMinSamplesError('');
+      syncComboControl();
+    } catch (error) {
+      if (comboMinSamplesPendingValue !== value) return;
+      comboMinSamplesPendingValue = null;
+      setComboMinSamplesError(error.message || '启用门槛保存失败，请重试');
+      syncComboControl();
+    }
+  }
+
+  function handleComboMinSamplesInput() {
+    window.clearTimeout(comboMinSamplesTimer);
+    const validation = validateComboMinSamples(els.comboMinSamplesInput.value);
+    if (validation.error) {
+      comboMinSamplesPendingValue = null;
+      setComboMinSamplesError(validation.error);
+      return;
+    }
+    comboMinSamplesPendingValue = validation.value;
+    setComboMinSamplesError('');
+    comboMinSamplesTimer = window.setTimeout(saveComboMinSamples, 450);
+  }
+
+  function handleComboMinSamplesBlur() {
+    window.clearTimeout(comboMinSamplesTimer);
+    comboMinSamplesTimer = 0;
+    const validation = validateComboMinSamples(els.comboMinSamplesInput.value);
+    if (validation.error) {
+      comboMinSamplesPendingValue = null;
+      setComboMinSamplesError('');
+      els.comboMinSamplesInput.value = String(state.comboMinSamples);
+      return;
+    }
+    if (validation.value === state.comboMinSamples && comboMinSamplesPendingValue === null) {
+      setComboMinSamplesError('');
+      syncComboControl();
+      return;
+    }
+    comboMinSamplesPendingValue = validation.value;
+    setComboMinSamplesError('');
+    saveComboMinSamples();
+  }
+
   els.minViewsEnabled.addEventListener('change', async () => {
     const wanted = els.minViewsEnabled.checked;
     setThresholdError('');
@@ -588,6 +783,14 @@
   els.comboPercent.addEventListener('change', handleComboChange);
   els.comboWindowDays.addEventListener('input', handleComboWindowInput);
   els.comboWindowDays.addEventListener('change', handleComboWindowChange);
+  els.comboMinSamplesInput.addEventListener('input', handleComboMinSamplesInput);
+  els.comboMinSamplesInput.addEventListener('blur', handleComboMinSamplesBlur);
+  els.comboMinSamplesInput.addEventListener('keydown', (event) => {
+    if (event.key === 'Enter') {
+      event.preventDefault();
+      els.comboMinSamplesInput.blur();
+    }
+  });
 
   els.comboFormulaInput.addEventListener('input', () => {
     formulaDirty = true;
@@ -897,13 +1100,7 @@
   // ---------------------------------------------------------------------------
 
   function getLearnedItems() {
-    return SF.getTypeDistribution(state).items
-      .sort((a, b) => {
-        if (a.locked !== b.locked) return a.locked ? -1 : 1;
-        if (b.count !== a.count) return b.count - a.count;
-        if (b.lastSeen !== a.lastSeen) return b.lastSeen - a.lastSeen;
-        return a.tag.localeCompare(b.tag, 'zh-Hans-CN');
-      });
+    return SF.sortTypeItems(SF.getTypeDistribution(state).items);
   }
 
   function getBlockedKeys() {
@@ -1030,6 +1227,185 @@
     return chip;
   }
 
+  function setLiveMenuOpen(wrapper, open) {
+    liveMenuOpen = open;
+    if (!wrapper) return;
+    wrapper.classList.toggle('is-open', open);
+    wrapper.setAttribute('aria-expanded', open ? 'true' : 'false');
+  }
+
+  function scheduleLiveMenuClose(wrapper) {
+    window.clearTimeout(liveMenuCloseTimer);
+    liveMenuCloseTimer = window.setTimeout(() => {
+      if (!wrapper || !wrapper.isConnected) return;
+      if (wrapper.matches(':hover') || wrapper.contains(document.activeElement)) return;
+      setLiveMenuOpen(wrapper, false);
+    }, 180);
+  }
+
+  async function setBlockAllLive(enabled) {
+    try {
+      const response = await request({ type: 'setBlockAllLive', enabled });
+      state = SF.normalizeState(response.state);
+      renderTagArea();
+      showToast(enabled ? '已屏蔽全部直播类型' : '已关闭全部直播屏蔽');
+    } catch (error) {
+      showToast(error.message || '直播屏蔽设置保存失败，请重试', 'error');
+      renderTagArea();
+    }
+  }
+
+  async function clearLiveBlocking() {
+    liveMenuOpen = false;
+    window.clearTimeout(liveMenuCloseTimer);
+    try {
+      const response = await request({ type: 'clearLiveBlocking' });
+      state = SF.normalizeState(response.state);
+      renderTagArea();
+      showToast('已取消屏蔽直播');
+    } catch (error) {
+      showToast(error.message || '操作失败，请重试', 'error');
+    }
+  }
+
+  function createLiveBlockedChip(liveTags) {
+    const wrapper = document.createElement('div');
+    wrapper.className = 'blocked-chip live-chip' + (liveMenuOpen ? ' is-open' : '');
+    wrapper.dataset.liveGroup = 'true';
+    wrapper.setAttribute('role', 'group');
+    wrapper.setAttribute('aria-label', '直播屏蔽');
+    wrapper.setAttribute('aria-haspopup', 'true');
+    wrapper.setAttribute('aria-expanded', liveMenuOpen ? 'true' : 'false');
+    wrapper.title = '悬停展开直播屏蔽选项';
+
+    const label = document.createElement('span');
+    label.className = 'chip-label';
+    label.textContent = SF.LIVE_TYPE_GROUP;
+
+    const meta = document.createElement('span');
+    meta.className = 'live-chip-meta';
+    meta.textContent = state.blockAllLive ? '全部' : String(liveTags.length);
+
+    const caret = document.createElement('span');
+    caret.className = 'live-chip-caret';
+    caret.setAttribute('aria-hidden', 'true');
+    caret.textContent = '▾';
+
+    const removeButton = document.createElement('button');
+    removeButton.type = 'button';
+    removeButton.className = 'chip-remove live-chip-remove';
+    removeButton.title = '取消屏蔽直播';
+    removeButton.setAttribute('aria-label', '取消屏蔽直播');
+    removeButton.innerHTML = ICONS.close;
+    removeButton.addEventListener('click', (event) => {
+      event.preventDefault();
+      event.stopPropagation();
+      clearLiveBlocking();
+    });
+
+    const menu = document.createElement('div');
+    menu.className = 'live-menu';
+
+    const card = document.createElement('div');
+    card.className = 'live-menu-card';
+
+    const allRow = document.createElement('div');
+    allRow.className = 'live-all-row';
+
+    const allCopy = document.createElement('div');
+    allCopy.className = 'live-all-copy';
+    const allTitle = document.createElement('strong');
+    allTitle.textContent = '全部直播类型';
+    const allHint = document.createElement('span');
+    allHint.textContent = '开启后屏蔽所有直播；关闭后只屏蔽下方勾选的类型';
+    allCopy.append(allTitle, allHint);
+
+    const allToggle = document.createElement('label');
+    allToggle.className = 'rule-toggle live-all-toggle';
+    const allInput = document.createElement('input');
+    allInput.type = 'checkbox';
+    allInput.setAttribute('role', 'switch');
+    allInput.checked = state.blockAllLive;
+    allInput.setAttribute('aria-label', '屏蔽全部直播类型');
+    const allTrack = document.createElement('span');
+    allTrack.className = 'rule-track';
+    allTrack.setAttribute('aria-hidden', 'true');
+    const allThumb = document.createElement('span');
+    allThumb.className = 'rule-thumb';
+    allTrack.append(allThumb);
+    allToggle.append(allInput, allTrack);
+    allInput.addEventListener('change', () => {
+      liveMenuOpen = true;
+      setBlockAllLive(allInput.checked);
+    });
+    allRow.append(allCopy, allToggle);
+    card.append(allRow);
+
+    const listTitle = document.createElement('div');
+    listTitle.className = 'live-menu-title';
+    listTitle.textContent = '已添加的直播类型';
+    card.append(listTitle);
+
+    if (liveTags.length === 0) {
+      const empty = document.createElement('p');
+      empty.className = 'live-menu-empty';
+      empty.textContent = '还没有单独添加直播类型，可以点击左侧「直播|类型」的 + 添加。';
+      card.append(empty);
+    } else {
+      const list = document.createElement('div');
+      list.className = 'live-options';
+      for (const tag of liveTags) {
+        const option = document.createElement('label');
+        option.className = 'live-option';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.checked = true;
+        checkbox.setAttribute('aria-label', '屏蔽 ' + tag);
+        const text = document.createElement('span');
+        text.textContent = tag;
+        checkbox.addEventListener('change', async () => {
+          if (checkbox.checked) return;
+          liveMenuOpen = true;
+          const removed = await removeBlockedTag(tag);
+          if (!removed) checkbox.checked = true;
+        });
+        option.append(checkbox, text);
+        list.append(option);
+      }
+      card.append(list);
+    }
+
+    menu.append(card);
+    wrapper.append(label, meta, caret, removeButton, menu);
+
+    wrapper.addEventListener('mouseenter', () => {
+      window.clearTimeout(liveMenuCloseTimer);
+      setLiveMenuOpen(wrapper, true);
+    });
+    wrapper.addEventListener('mouseleave', () => {
+      scheduleLiveMenuClose(wrapper);
+    });
+    wrapper.addEventListener('focusin', () => {
+      window.clearTimeout(liveMenuCloseTimer);
+      setLiveMenuOpen(wrapper, true);
+    });
+    wrapper.addEventListener('focusout', (event) => {
+      if (wrapper.contains(event.relatedTarget)) return;
+      scheduleLiveMenuClose(wrapper);
+    });
+
+    if (liveMenuOpen) {
+      window.requestAnimationFrame(() => {
+        if (!wrapper.isConnected) return;
+        if (!wrapper.matches(':hover') && !wrapper.contains(document.activeElement)) {
+          setLiveMenuOpen(wrapper, false);
+        }
+      });
+    }
+
+    return wrapper;
+  }
+
   function renderLearned() {
     const all = getLearnedItems();
     const blocked = getBlockedKeys();
@@ -1054,12 +1430,17 @@
   }
 
   function renderBlocked() {
-    const total = state.blockedTags.length;
-    els.blockedCount.textContent = String(total);
-    els.blockedList.replaceChildren(...state.blockedTags.map(createBlockedChip));
-    els.dropHint.hidden = total > 0;
-    els.dropTail.hidden = total === 0;
-    els.dropZone.classList.toggle('has-items', total > 0);
+    const liveTags = state.blockedTags.filter((tag) => SF.isLiveTypeTag(tag));
+    const normalTags = state.blockedTags.filter((tag) => !SF.isLiveTypeTag(tag));
+    const showLiveGroup = state.blockAllLive || liveTags.length > 0;
+    const nodes = normalTags.map(createBlockedChip);
+    if (showLiveGroup) nodes.push(createLiveBlockedChip(liveTags));
+    els.blockedCount.textContent = String(nodes.length);
+    els.blockedList.replaceChildren(...nodes);
+    const hasItems = nodes.length > 0;
+    els.dropHint.hidden = hasItems;
+    els.dropTail.hidden = !hasItems;
+    els.dropZone.classList.toggle('has-items', hasItems);
   }
 
   function renderTagArea() {
@@ -1207,6 +1588,13 @@
       return false;
     }
 
+    if (SF.isLiveTypeLabel(tag) && state.blockAllLive) {
+      const message = '「直播」已在屏蔽栏中';
+      if (source === 'drop') showToast(message, 'info');
+      else setTagError(message);
+      return false;
+    }
+
     const key = SF.normalizeTag(tag);
     if (state.blockedTags.some((item) => SF.normalizeTag(item) === key)) {
       const message = '「' + tag + '」已在屏蔽栏中';
@@ -1222,7 +1610,11 @@
       state = SF.normalizeState(response.state);
       setTagError('');
       renderTagArea();
-      showToast('已屏蔽「' + tag + '」');
+      showToast(
+        SF.isLiveTypeLabel(tag)
+          ? '已屏蔽「直播」，默认开启全部直播类型'
+          : '已屏蔽「' + tag + '」'
+      );
       return true;
     } catch (error) {
       const message = error.message || '添加失败，请重试';
@@ -1239,8 +1631,10 @@
       state = SF.normalizeState(response.state);
       renderTagArea();
       showToast('已取消屏蔽「' + tag + '」');
+      return true;
     } catch (error) {
       showToast(error.message || '操作失败，请重试', 'error');
+      return false;
     }
   }
 
@@ -1428,7 +1822,7 @@
     // Block-count updates write state frequently while the user browses in
     // another tab. Rebuilding every chip on each such update would be wasted
     // work, so only touch the type/block columns when their content changed.
-    const tagKey = JSON.stringify([state.blockedTags, state.learned]);
+    const tagKey = JSON.stringify([state.blockedTags, state.learned, state.blockAllLive]);
     if (tagKey !== renderedTagKey) {
       renderedTagKey = tagKey;
       renderTagArea();
@@ -1442,16 +1836,49 @@
   }
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
-    if (areaName !== 'local' || !changes[SF.STORAGE_KEY]) return;
-    applyState(changes[SF.STORAGE_KEY].newValue);
+    if (areaName !== 'local') return;
+    if (changes[SF.VIDEO_SAMPLES_KEY]) {
+      dailyBrowseRefreshToken += 1;
+      dailyBrowseStore = changes[SF.VIDEO_SAMPLES_KEY].newValue || null;
+      dailyBrowseStoreLoaded = true;
+      dailyBrowseSignature = '';
+      renderDailyBrowse();
+    }
+    if (changes[SF.STORAGE_KEY]) applyState(changes[SF.STORAGE_KEY].newValue);
   });
+
+  // Keep the "today" badge and rolling five-day window accurate when the
+  // options tab stays open across midnight or is brought back to the front.
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) return;
+    renderStats();
+    renderDailyBrowse();
+  });
+  (function scheduleDailyBrowseRefresh() {
+    const now = Date.now();
+    const next = new Date(now);
+    next.setHours(24, 0, 0, 50);
+    window.setTimeout(() => {
+      renderStats();
+      renderDailyBrowse();
+      scheduleDailyBrowseRefresh();
+    }, Math.max(1000, next.getTime() - now));
+  })();
 
   chrome.runtime.sendMessage({ type: 'getState' })
     .then((response) => {
       if (!response || !response.ok) throw new Error('状态读取失败');
       return response.state;
     })
-    .catch(() => chrome.storage.local.get(SF.STORAGE_KEY).then((result) => result[SF.STORAGE_KEY]))
+    .catch(() => chrome.storage.local.get([SF.STORAGE_KEY, SF.COMMENT_KEYWORDS_KEY]).then((result) => {
+      const stored = result[SF.STORAGE_KEY];
+      const backup = result[SF.COMMENT_KEYWORDS_KEY];
+      if (stored && Array.isArray(backup) && backup.length > 0) {
+        const current = Array.isArray(stored.commentKeywords) ? stored.commentKeywords : [];
+        if (current.length === 0) return { ...stored, commentKeywords: backup };
+      }
+      return stored;
+    }))
     .then((value) => {
       thresholdPendingValue = null;
       applyState(value);
@@ -1459,5 +1886,6 @@
     .catch(() => {
       applyState(null);
       showToast('读取设置失败，请刷新页面重试', 'error');
-    });
+    })
+    .then(loadDailyBrowse);
 })();

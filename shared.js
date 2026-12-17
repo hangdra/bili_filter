@@ -9,6 +9,9 @@
 
   const STORAGE_KEY = 'biliFilterState';
   const VIDEO_SAMPLES_KEY = 'biliFilterVideoSamples';
+  const COMMENT_KEYWORDS_KEY = 'biliFilterCommentKeywords';
+  const LIVE_TYPE_GROUP = '直播';
+  const LIVE_TYPE_PREFIX = LIVE_TYPE_GROUP + '|';
   const SCHEMA_VERSION = 4;
   const DEFAULT_MIN_VIEWS = 1000;
   const DEFAULT_COMBO_TOP_PERCENT = 20;
@@ -22,6 +25,8 @@
   // The combo window can be dragged up to the configured retention days.
   const MAX_COMBO_WINDOW_DAYS = MAX_RETENTION_DAYS;
   const MIN_COMBO_SAMPLES = 10000;
+  const MIN_COMBO_MIN_SAMPLES = 0;
+  const MAX_COMBO_MIN_SAMPLES = Number.MAX_SAFE_INTEGER;
   const MAX_COMBO_SAMPLE_COUNT = 200000;
   const MAX_VIDEO_SAMPLES_REPORT = 200;
   const MAX_VIDEO_SAMPLES_PER_MESSAGE = 5000;
@@ -38,6 +43,9 @@
   const MAX_LEARNED_REPORT = 50;
   const MAX_BLOCKED_REPORT = 1000;
   const RECENT_BLOCK_DAYS = 7;
+  // The options page shows how many video cards were browsed each day for
+  // the most recent five local calendar days that actually have data.
+  const DAILY_BROWSE_DAYS = 5;
   const BLOCK_REASON_KEYS = ['type', 'combo', 'views'];
   const VIDEO_TYPE = '视频';
   const HEAT_FORMULA_VERSION = 1;
@@ -167,6 +175,43 @@
     if (NUMERIC_ONLY_RE.test(label) || COUNT_LIKE_RE.test(label)) return false;
     if (!/[\p{L}\p{N}]/u.test(label)) return false;
     return true;
+  }
+
+  /**
+   * Live cards use the top-left "直播" badge plus a sub type (for example
+   * 主机游戏 or 点唱). That sub type is stored as "直播|主机游戏" so the type
+   * library and block bar can group every live type under one 直播 chip.
+   */
+  function isLiveTypeLabel(value) {
+    return normalizeTag(value) === normalizeTag(LIVE_TYPE_GROUP);
+  }
+
+  function normalizeLiveTypeTag(value) {
+    const text = cleanTag(value).replace(/｜/g, '|');
+    if (!text.startsWith(LIVE_TYPE_PREFIX)) return '';
+    const subtype = cleanTag(text.slice(LIVE_TYPE_PREFIX.length));
+    if (!subtype) return '';
+    if (isLiveTypeLabel(subtype)) return '';
+    const tag = LIVE_TYPE_PREFIX + subtype;
+    return isPlausibleTypeLabel(tag) ? tag : '';
+  }
+
+  function isLiveTypeTag(value) {
+    return Boolean(normalizeLiveTypeTag(value));
+  }
+
+  function makeLiveTypeTag(value) {
+    const raw = cleanTag(value);
+    if (!raw) return '';
+    const existing = normalizeLiveTypeTag(raw);
+    if (existing) return existing;
+    if (isLiveTypeLabel(raw)) return '';
+    return normalizeLiveTypeTag(LIVE_TYPE_PREFIX + raw);
+  }
+
+  function getLiveTypeSubtype(value) {
+    const tag = normalizeLiveTypeTag(value);
+    return tag ? tag.slice(LIVE_TYPE_PREFIX.length) : '';
   }
 
   function isPublishTimeLabel(value) {
@@ -315,6 +360,19 @@
       : (typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN);
     if (!Number.isFinite(number)) return DEFAULT_COMBO_TOP_PERCENT;
     return Math.min(MAX_COMBO_TOP_PERCENT, Math.max(MIN_COMBO_TOP_PERCENT, Math.round(number)));
+  }
+
+  /**
+   * Minimum number of window samples needed before combo blocking applies.
+   * Missing/invalid values keep the historical default of 10,000; stored
+   * values are always non-negative integers.
+   */
+  function clampComboMinSamples(value) {
+    const number = typeof value === 'number'
+      ? value
+      : (typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN);
+    if (!Number.isFinite(number)) return MIN_COMBO_SAMPLES;
+    return Math.min(MAX_COMBO_MIN_SAMPLES, Math.max(MIN_COMBO_MIN_SAMPLES, Math.floor(number)));
   }
 
   function clampRetentionDays(value) {
@@ -704,6 +762,20 @@
   }
 
   /**
+   * Blocked video cards hidden on the current local calendar day only.
+   * Comments are counted separately in stats.commentBlocked.
+   */
+  function countTodayBlocks(stats, now) {
+    const nowNumber = Number(now);
+    const nowMs = Number.isFinite(nowNumber) && nowNumber > 0 ? nowNumber : Date.now();
+    const daily = stats && typeof stats === 'object' && stats.daily && typeof stats.daily === 'object'
+      ? stats.daily
+      : {};
+    const count = Number(daily[localDateKey(nowMs)]);
+    return Number.isFinite(count) && count > 0 ? Math.floor(count) : 0;
+  }
+
+  /**
    * Age-adjusted popularity score.
    *
    * View counts of ordinary videos grow roughly as a power law with the age of
@@ -945,7 +1017,7 @@
     return normalizeComboProfile(null, windowDays, retentionDays);
   }
 
-  function normalizeComboProfile(rawProfile, fallbackWindowDays, retentionDays) {
+  function normalizeComboProfile(rawProfile, fallbackWindowDays, retentionDays, minSamples) {
     const input = rawProfile && typeof rawProfile === 'object' && !Array.isArray(rawProfile)
       ? rawProfile
       : {};
@@ -955,7 +1027,9 @@
       input.windowDays === undefined ? fallbackWindowDays : input.windowDays,
       retentionDays
     );
-    const ready = sampleCount >= MIN_COMBO_SAMPLES;
+    const minimum = clampComboMinSamples(minSamples === undefined ? input.minSamples : minSamples);
+    // Even a threshold of 0 needs at least one observation to compute a cutoff.
+    const ready = sampleCount >= minimum && sampleCount > 0;
     const rawThreshold = Number(input.threshold);
     const threshold = ready && Number.isFinite(rawThreshold) && rawThreshold >= 0
       ? rawThreshold
@@ -971,6 +1045,7 @@
     return {
       formulaVersion: HEAT_FORMULA_VERSION,
       sampleCount,
+      minSamples: minimum,
       threshold,
       ready,
       windowDays,
@@ -1077,6 +1152,35 @@
 
   function addVideoSamples(store, samples, seenAt, now, retentionDays) {
     return addVideoSamplesWithResult(store, samples, seenAt, now, retentionDays).accepted;
+  }
+
+  /**
+   * Count browsed video cards per local calendar day for the most recent
+   * `days` natural days (today included). Days without valid samples are
+   * skipped, and the result is ordered newest first so the options page can
+   * render one DIV per day directly. Each entry is { dateKey, count }.
+   */
+  function getRecentDailyBrowseCounts(store, now, days) {
+    const nowNumber = Number(now);
+    const nowMs = Number.isFinite(nowNumber) && nowNumber > 0 ? nowNumber : Date.now();
+    const requested = Number(days);
+    const safeDays = Number.isFinite(requested) && requested > 0
+      ? Math.floor(requested)
+      : DAILY_BROWSE_DAYS;
+    const daily = store && store.daily && typeof store.daily === 'object' && !Array.isArray(store.daily)
+      ? store.daily
+      : {};
+    const result = [];
+    for (const dateKey of recentDateKeys(nowMs, safeDays)) {
+      const list = daily[dateKey];
+      if (!Array.isArray(list)) continue;
+      let count = 0;
+      for (const rawSample of list) {
+        if (normalizeVideoSample(rawSample, nowMs)) count += 1;
+      }
+      if (count > 0) result.push({ dateKey, count });
+    }
+    return result;
   }
 
   function formatBeijingTime(timestamp) {
@@ -1301,9 +1405,9 @@
   /**
    * Build the global threshold for the current settings from historical
    * observations only. A threshold is published only after the selected window
-   * contains at least MIN_COMBO_SAMPLES samples.
+   * contains at least the configured minimum samples (10,000 by default).
    */
-  function computeComboProfile(store, windowDays, topPercent, now, formula, retentionDays) {
+  function computeComboProfile(store, windowDays, topPercent, now, formula, retentionDays, minSamples) {
     const nowNumber = Number(now);
     const nowMs = Number.isFinite(nowNumber) && nowNumber > 0 ? nowNumber : Date.now();
     const window = clampComboWindowDays(windowDays, retentionDays);
@@ -1327,7 +1431,9 @@
       }
     }
     const sampleCount = scores.length;
-    const ready = sampleCount >= MIN_COMBO_SAMPLES;
+    const minimum = clampComboMinSamples(minSamples);
+    // Even a threshold of 0 needs at least one observation to compute a cutoff.
+    const ready = sampleCount >= minimum && sampleCount > 0;
     const threshold = ready ? computeHeatCutoff(scores, topPercent) : null;
     const startDate = new Date(nowMs);
     startDate.setHours(12, 0, 0, 0);
@@ -1335,6 +1441,7 @@
     return {
       formulaVersion: HEAT_FORMULA_VERSION,
       sampleCount,
+      minSamples: minimum,
       threshold,
       ready,
       windowDays: window,
@@ -1356,6 +1463,7 @@
       retentionDays: DEFAULT_RETENTION_DAYS,
       comboTopPercent: DEFAULT_COMBO_TOP_PERCENT,
       comboWindowDays: DEFAULT_COMBO_WINDOW_DAYS,
+      comboMinSamples: MIN_COMBO_SAMPLES,
       comboFormula: DEFAULT_COMBO_FORMULA,
       comboProfile: createDefaultComboProfile(DEFAULT_COMBO_WINDOW_DAYS),
       blockedTags: [],
@@ -1367,7 +1475,8 @@
         byTag: {},
         commentBlocked: 0,
         updatedAt: 0
-      }
+      },
+      blockAllLive: false
     };
   }
 
@@ -1399,6 +1508,7 @@
       }
 
       if (!isPlausibleTypeLabel(tag)) continue;
+      if (isLiveTypeLabel(tag)) continue;
       const key = normalizeTag(tag);
       if (!key) continue;
 
@@ -1418,6 +1528,7 @@
       }
     }
 
+    collapseLiveLearned(learned);
     const pruned = pruneLearned(learned);
     const nowNumber = Number(now);
     const nowMs = Number.isFinite(nowNumber) && nowNumber > 0 ? nowNumber : Date.now();
@@ -1446,15 +1557,24 @@
     const blockedKeys = new Set();
     const commentKeywords = [];
     const commentKeywordKeys = new Set();
+    let blockAllLive = input.blockAllLive === true;
     const nowNumber = Number(now);
     const nowMs = Number.isFinite(nowNumber) && nowNumber > 0 ? nowNumber : Date.now();
     const retentionDays = clampRetentionDays(input.retentionDays);
     const comboWindowDays = clampComboWindowDays(input.comboWindowDays, retentionDays);
+    const comboMinSamples = clampComboMinSamples(input.comboMinSamples);
     const comboFormula = normalizeComboFormula(input.comboFormula);
 
     if (Array.isArray(input.blockedTags)) {
       for (const value of input.blockedTags) {
-        const tag = cleanTag(value);
+        const rawTag = cleanTag(value);
+        if (isLiveTypeLabel(rawTag)) {
+          // Older versions stored the bare 直播 badge as a blocked type.
+          blockAllLive = true;
+          continue;
+        }
+        const liveTag = normalizeLiveTypeTag(rawTag);
+        const tag = liveTag || rawTag;
         if (!isPlausibleTypeLabel(tag)) continue;
         if (isNonBlockableType(tag)) continue;
         const key = normalizeTag(tag);
@@ -1463,6 +1583,15 @@
         blockedTags.push(tag);
         if (blockedTags.length >= MAX_BLOCKED_TAGS) break;
       }
+    }
+
+    // If both the old bare label and its prefixed live label are blocked,
+    // keep only the prefixed live entry.
+    for (const liveTag of blockedTags.filter((tag) => isLiveTypeTag(tag))) {
+      const bareKey = normalizeTag(getLiveTypeSubtype(liveTag));
+      if (!bareKey) continue;
+      const bareIndex = blockedTags.findIndex((tag) => normalizeTag(tag) === bareKey);
+      if (bareIndex !== -1) blockedTags.splice(bareIndex, 1);
     }
 
     if (Array.isArray(input.commentKeywords)) {
@@ -1489,12 +1618,66 @@
       retentionDays,
       comboTopPercent: clampComboTopPercent(input.comboTopPercent),
       comboWindowDays,
+      comboMinSamples,
       comboFormula,
-      comboProfile: normalizeComboProfile(input.comboProfile, comboWindowDays, retentionDays),
+      comboProfile: normalizeComboProfile(input.comboProfile, comboWindowDays, retentionDays, comboMinSamples),
       blockedTags,
+      blockAllLive,
       learned: normalizeLearned(input.learned, nowMs, retentionDays),
       stats: normalizeStats(input.stats, nowMs, retentionDays)
     };
+  }
+
+  function mergeBareLiveLearned(learned, liveTag, liveKey) {
+    const subtype = getLiveTypeSubtype(liveTag);
+    const bareKey = normalizeTag(subtype);
+    if (!bareKey || bareKey === liveKey) return;
+    const bare = learned[bareKey];
+    const target = learned[liveKey];
+    if (!bare || typeof bare !== 'object' || !target) return;
+    if (isLiveTypeLabel(bare.tag || bareKey)) return;
+    target.count += Number.isFinite(Number(bare.count)) ? Number(bare.count) : 0;
+    if (bare.firstSeen && (!target.firstSeen || bare.firstSeen < target.firstSeen)) {
+      target.firstSeen = bare.firstSeen;
+    }
+    if (bare.lastSeen > target.lastSeen) target.lastSeen = bare.lastSeen;
+    delete learned[bareKey];
+  }
+
+  function collapseLiveLearned(learned) {
+    for (const [key, record] of Object.entries(learned)) {
+      if (!isLiveTypeTag(key)) continue;
+      if (!record || typeof record !== 'object') continue;
+      const liveTag = normalizeLiveTypeTag(record.tag || key) || normalizeLiveTypeTag(key);
+      const subtype = getLiveTypeSubtype(liveTag || key);
+      const bareKey = normalizeTag(subtype);
+      if (!bareKey || bareKey === key) continue;
+      const bare = learned[bareKey];
+      if (!bare || typeof bare !== 'object') continue;
+      if (isLiveTypeLabel(bare.tag || bareKey)) continue;
+      record.count = (Number.isFinite(Number(record.count)) ? Number(record.count) : 0)
+        + (Number.isFinite(Number(bare.count)) ? Number(bare.count) : 0);
+      if (bare.firstSeen && (!record.firstSeen || bare.firstSeen < record.firstSeen)) {
+        record.firstSeen = bare.firstSeen;
+      }
+      if (bare.lastSeen > record.lastSeen) record.lastSeen = bare.lastSeen;
+      delete learned[bareKey];
+    }
+  }
+
+  function migrateBareLiveBlocked(state, liveTag) {
+    if (!state || !Array.isArray(state.blockedTags)) return;
+    const subtype = getLiveTypeSubtype(liveTag);
+    const bareKey = normalizeTag(subtype);
+    const liveKey = normalizeTag(liveTag);
+    if (!bareKey || !liveKey || bareKey === liveKey) return;
+    const index = state.blockedTags.findIndex((item) => normalizeTag(item) === bareKey);
+    if (index === -1) return;
+    if (state.blockedTags.some((item) => normalizeTag(item) === liveKey)) {
+      state.blockedTags.splice(index, 1);
+    } else {
+      state.blockedTags[index] = liveTag;
+    }
   }
 
   /**
@@ -1508,7 +1691,10 @@
     let accepted = 0;
 
     for (const rawTag of tags.slice(0, 200)) {
-      const tag = cleanTag(rawTag);
+      const rawText = cleanTag(rawTag);
+      if (isLiveTypeLabel(rawText)) continue;
+      const liveTag = normalizeLiveTypeTag(rawText);
+      const tag = liveTag || rawText;
       if (!isPlausibleTypeLabel(tag)) continue;
       const key = normalizeTag(tag);
       if (!key) continue;
@@ -1528,6 +1714,12 @@
           lastSeen: timestamp
         };
       }
+      // Move an old unprefixed live-area label (for example 主机游戏) into
+      // the new "直播|主机游戏" bucket once it is seen on a live card.
+      if (liveTag) {
+        mergeBareLiveLearned(state.learned, liveTag, key);
+        migrateBareLiveBlocked(state, liveTag);
+      }
     }
 
     state.learned = pruneLearned(state.learned);
@@ -1535,7 +1727,16 @@
   }
 
   function addBlockedTag(state, rawTag) {
-    const tag = cleanTag(rawTag);
+    const rawText = cleanTag(rawTag);
+    if (isLiveTypeLabel(rawText)) {
+      // Manually adding the bare 直播 type means the live group itself:
+      // "全部直播类型" starts enabled, unlike adding a single 直播|xxx tag.
+      if (state.blockAllLive === true) return { added: false, reason: 'duplicate' };
+      state.blockAllLive = true;
+      return { added: true, tag: LIVE_TYPE_GROUP };
+    }
+    const liveTag = normalizeLiveTypeTag(rawText);
+    const tag = liveTag || rawText;
     if (!isPlausibleTypeLabel(tag)) return { added: false, reason: 'invalid' };
     if (isNonBlockableType(tag)) return { added: false, reason: 'locked' };
     const key = normalizeTag(tag);
@@ -1553,6 +1754,15 @@
     if (index === -1) return false;
     state.blockedTags.splice(index, 1);
     return true;
+  }
+
+  function clearLiveBlocking(state) {
+    if (!state || typeof state !== 'object') return 0;
+    state.blockAllLive = false;
+    if (!Array.isArray(state.blockedTags)) return 0;
+    const before = state.blockedTags.length;
+    state.blockedTags = state.blockedTags.filter((tag) => !isLiveTypeTag(tag));
+    return before - state.blockedTags.length;
   }
 
   function addCommentKeyword(state, rawKeyword) {
@@ -1609,6 +1819,7 @@
       if (!rawRecord || typeof rawRecord !== 'object') continue;
       const tag = cleanTag(rawRecord.tag || rawKey);
       if (!isPlausibleTypeLabel(tag)) continue;
+      if (isLiveTypeLabel(tag)) continue;
       const key = normalizeTag(tag);
       if (!key) continue;
       const existing = byKey.get(key);
@@ -1650,9 +1861,30 @@
     return { total, items };
   }
 
+  /**
+   * Live types always sort after every non-live type (except the locked
+   * built-in 视频 item); live types sort among themselves by count.
+   */
+  function compareTypeItems(a, b) {
+    if (a.locked !== b.locked) return a.locked ? -1 : 1;
+    const aLive = isLiveTypeTag(a.tag);
+    const bLive = isLiveTypeTag(b.tag);
+    if (aLive !== bLive) return aLive ? 1 : -1;
+    if (b.count !== a.count) return b.count - a.count;
+    if (b.lastSeen !== a.lastSeen) return b.lastSeen - a.lastSeen;
+    return String(a.tag).localeCompare(String(b.tag), 'zh-Hans-CN');
+  }
+
+  function sortTypeItems(items) {
+    return (Array.isArray(items) ? items.slice() : []).sort(compareTypeItems);
+  }
+
   const api = {
     STORAGE_KEY,
     VIDEO_SAMPLES_KEY,
+    COMMENT_KEYWORDS_KEY,
+    LIVE_TYPE_GROUP,
+    LIVE_TYPE_PREFIX,
     SCHEMA_VERSION,
     DEFAULT_MIN_VIEWS,
     DEFAULT_COMBO_TOP_PERCENT,
@@ -1662,6 +1894,8 @@
     MIN_COMBO_WINDOW_DAYS,
     MAX_COMBO_WINDOW_DAYS,
     MIN_COMBO_SAMPLES,
+    MIN_COMBO_MIN_SAMPLES,
+    MAX_COMBO_MIN_SAMPLES,
     MAX_COMBO_SAMPLE_COUNT,
     MAX_VIDEO_SAMPLES_REPORT,
     MAX_VIDEO_SAMPLES_PER_MESSAGE,
@@ -1677,6 +1911,7 @@
     MAX_LEARNED_REPORT,
     MAX_BLOCKED_REPORT,
     RECENT_BLOCK_DAYS,
+    DAILY_BROWSE_DAYS,
     BLOCK_REASON_KEYS,
     VIDEO_TYPE,
     HEAT_FORMULA_VERSION,
@@ -1695,11 +1930,17 @@
     isNonBlockableType,
     isDurationLabel,
     isPlausibleTypeLabel,
+    isLiveTypeLabel,
+    normalizeLiveTypeTag,
+    isLiveTypeTag,
+    makeLiveTypeTag,
+    getLiveTypeSubtype,
     isPublishTimeLabel,
     parsePublishTime,
     parseCount,
     clampMinViews,
     clampComboTopPercent,
+    clampComboMinSamples,
     clampRetentionDays,
     clampComboWindowDays,
     compileHeatFormula,
@@ -1712,6 +1953,7 @@
     recordBlockedCount,
     recordCommentBlockedCount,
     countRecentBlocks,
+    countTodayBlocks,
     computeHeatFromAge,
     computeMinViewsForAge,
     findMinViewsForAge,
@@ -1725,6 +1967,7 @@
     normalizeSampleStore,
     addVideoSamples,
     addVideoSamplesWithResult,
+    getRecentDailyBrowseCounts,
     formatBeijingTime,
     parseBeijingTime,
     formatHistoryCsv,
@@ -1735,11 +1978,14 @@
     recordLearnedTags,
     addBlockedTag,
     removeBlockedTag,
+    clearLiveBlocking,
     addCommentKeyword,
     removeCommentKeyword,
     formatNumber,
     formatPercent,
-    getTypeDistribution
+    getTypeDistribution,
+    compareTypeItems,
+    sortTypeItems
   };
 
   if (typeof module === 'object' && module.exports) module.exports = api;

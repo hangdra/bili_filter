@@ -216,6 +216,54 @@ test('combo profile threshold follows the saved custom formula', () => {
   assert.equal(SF.normalizeState({ comboFormula: 'views + bad' }).comboFormula, SF.DEFAULT_COMBO_FORMULA);
 });
 
+test('combo enable threshold is configurable from 0 upward and stays a non-negative integer', () => {
+  const now = localTime(2026, 12, 15, 12, 0);
+  const todayKey = SF.localDateKey(now);
+  const two = { daily: { [todayKey]: [[0, 1000], [0, 2000]] } };
+
+  const byDefault = SF.computeComboProfile(two, 30, 20, now);
+  assert.equal(byDefault.minSamples, 10000);
+  assert.equal(byDefault.ready, false);
+
+  const lowered = SF.computeComboProfile(two, 30, 20, now, undefined, 360, 2);
+  assert.equal(lowered.minSamples, 2);
+  assert.equal(lowered.ready, true);
+  assert.ok(Number.isFinite(lowered.threshold));
+
+  const higher = SF.computeComboProfile(two, 30, 20, now, undefined, 360, 3);
+  assert.equal(higher.minSamples, 3);
+  assert.equal(higher.ready, false);
+  assert.equal(higher.threshold, null);
+
+  // 0 is allowed, but an empty window still has no samples from which to
+  // compute a cutoff; one observation is then enough to become active.
+  const zeroEmpty = SF.computeComboProfile({}, 30, 20, now, undefined, 360, 0);
+  assert.equal(zeroEmpty.minSamples, 0);
+  assert.equal(zeroEmpty.ready, false);
+  assert.equal(zeroEmpty.threshold, null);
+  const zeroWithSample = SF.computeComboProfile(two, 30, 20, now, undefined, 360, 0);
+  assert.equal(zeroWithSample.ready, true);
+  assert.equal(zeroWithSample.sampleCount, 2);
+
+  const defaults = SF.createDefaultState();
+  assert.equal(defaults.comboMinSamples, 10000);
+  assert.equal(defaults.comboProfile.minSamples, 10000);
+  assert.equal(SF.normalizeState({}).comboMinSamples, 10000);
+  assert.equal(SF.normalizeState({ comboMinSamples: 0 }).comboMinSamples, 0);
+  assert.equal(SF.normalizeState({ comboMinSamples: 25 }).comboMinSamples, 25);
+  assert.equal(SF.normalizeState({ comboMinSamples: 25 }).comboProfile.minSamples, 25);
+  assert.equal(SF.normalizeState({ comboMinSamples: -5 }).comboMinSamples, 0);
+  assert.equal(SF.normalizeState({ comboMinSamples: 12.9 }).comboMinSamples, 12);
+  assert.equal(SF.normalizeState({ comboMinSamples: 'abc' }).comboMinSamples, 10000);
+  assert.equal(
+    SF.normalizeState({ comboMinSamples: Number.MAX_SAFE_INTEGER }).comboMinSamples,
+    Number.MAX_SAFE_INTEGER
+  );
+  assert.equal(SF.normalizeComboProfile({ sampleCount: 2, threshold: 25 }, 30, 360, 2).ready, true);
+  assert.equal(SF.normalizeComboProfile({ sampleCount: 2, threshold: 25 }, 30, 360, 3).ready, false);
+  assert.equal(SF.normalizeComboProfile({ sampleCount: 0, threshold: 25 }, 30, 360, 0).ready, false);
+});
+
 test('reference view counts invert the heat formula at ten age marks', () => {
   assert.deepEqual(SF.COMBO_REFERENCE_DAY_MARKS, [0, 1, 2, 3, 4, 5, 6, 7, 14, 30]);
   const threshold = 258.8;
@@ -289,6 +337,115 @@ test('comment keyword add and remove ignore case and full-width differences', ()
   assert.equal(state.commentKeywords.length, 0);
 });
 
+test('live types use the 直播| prefix and the live group keeps legacy state', () => {
+  assert.equal(SF.makeLiveTypeTag('主机游戏'), '直播|主机游戏');
+  assert.equal(SF.makeLiveTypeTag('直播|点唱'), '直播|点唱');
+  assert.equal(SF.makeLiveTypeTag('直播'), '');
+  assert.equal(SF.isLiveTypeTag('直播｜点唱'), true);
+  assert.equal(SF.getLiveTypeSubtype('直播|白银之城'), '白银之城');
+  assert.equal(SF.isLiveTypeLabel('直播'), true);
+
+  const now = localTime(2026, 12, 15, 12, 0);
+  const state = SF.normalizeState({
+    blockedTags: ['直播', '直播｜点唱', '广告'],
+    learned: {
+      直播: { tag: '直播', count: 9, lastSeen: now - 1000 },
+      主机游戏: { tag: '主机游戏', count: 3, firstSeen: now - 1000, lastSeen: now - 1000 },
+      广告: { tag: '广告', count: 1, lastSeen: now - 1000 }
+    },
+    blockAllLive: false
+  }, now);
+  assert.equal(state.blockAllLive, true);
+  assert.deepEqual(state.blockedTags, ['直播|点唱', '广告']);
+  assert.equal(state.learned['直播'], undefined);
+  assert.equal(state.learned['主机游戏'].count, 3);
+  assert.equal(SF.getTypeDistribution(state).items.some((item) => item.tag === '直播'), false);
+
+  // Seeing a prefixed live label moves the old bare subtype record over.
+  SF.recordLearnedTags(state, ['直播|主机游戏'], now + 100);
+  assert.equal(state.learned['主机游戏'], undefined);
+  assert.equal(state.learned['直播|主机游戏'].count, 4);
+  assert.equal(state.learned['直播|主机游戏'].tag, '直播|主机游戏');
+  assert.equal(state.learned['直播|主机游戏'].firstSeen, now - 1000);
+
+  const defaults = SF.normalizeState({});
+  assert.equal(defaults.blockAllLive, false);
+
+  // Manually adding the bare 直播 type turns the live group on by default.
+  const manualLive = SF.createDefaultState();
+  assert.equal(SF.addBlockedTag(manualLive, '直播').added, true);
+  assert.equal(manualLive.blockAllLive, true);
+  assert.deepEqual(manualLive.blockedTags, []);
+  assert.equal(SF.addBlockedTag(manualLive, '直播').reason, 'duplicate');
+
+  // Adding a single 直播|xxx type keeps the live group switch off by default.
+  const singleLive = SF.createDefaultState();
+  assert.equal(SF.addBlockedTag(singleLive, '直播｜点唱').added, true);
+  assert.deepEqual(singleLive.blockedTags, ['直播|点唱']);
+  assert.equal(singleLive.blockAllLive, false);
+  assert.equal(SF.normalizeState(singleLive).blockAllLive, false);
+  singleLive.blockAllLive = true;
+  assert.equal(SF.clearLiveBlocking(singleLive), 1);
+  assert.deepEqual(singleLive.blockedTags, []);
+  assert.equal(singleLive.blockAllLive, false);
+
+  // A bare type already in the library is rewritten when its live area appears.
+  const arcState = SF.createDefaultState();
+  arcState.learned['弧光猎人(arc raiders)'] = {
+    tag: '弧光猎人(ARC Raiders)',
+    count: 3,
+    firstSeen: now - 2000,
+    lastSeen: now - 2000
+  };
+  SF.recordLearnedTags(arcState, ['直播|弧光猎人(ARC Raiders)'], now + 100);
+  assert.equal(arcState.learned['弧光猎人(arc raiders)'], undefined);
+  assert.equal(arcState.learned['直播|弧光猎人(arc raiders)'].count, 4);
+  assert.equal(arcState.learned['直播|弧光猎人(arc raiders)'].tag, '直播|弧光猎人(ARC Raiders)');
+
+  // Existing state that already contains both forms collapses into the live one.
+  const duplicateState = SF.normalizeState({
+    blockedTags: ['弧光猎人(ARC Raiders)', '直播|弧光猎人(ARC Raiders)'],
+    learned: {
+      '弧光猎人(ARC Raiders)': { tag: '弧光猎人(ARC Raiders)', count: 2, lastSeen: now - 1000 },
+      '直播|弧光猎人(ARC Raiders)': { tag: '直播|弧光猎人(ARC Raiders)', count: 3, lastSeen: now - 1000 }
+    }
+  }, now);
+  assert.deepEqual(duplicateState.blockedTags, ['直播|弧光猎人(ARC Raiders)']);
+  assert.equal(duplicateState.learned['弧光猎人(arc raiders)'], undefined);
+  assert.equal(duplicateState.learned['直播|弧光猎人(arc raiders)'].count, 5);
+  assert.equal(duplicateState.learned['直播|弧光猎人(arc raiders)'].tag, '直播|弧光猎人(ARC Raiders)');
+
+  const legacyBlocked = SF.createDefaultState();
+  legacyBlocked.blockedTags = ['主机游戏'];
+  SF.recordLearnedTags(legacyBlocked, ['直播|主机游戏'], now + 100);
+  assert.deepEqual(legacyBlocked.blockedTags, ['直播|主机游戏']);
+});
+
+test('comment block list survives repeated state normalization', () => {
+  let state = SF.createDefaultState();
+  SF.addCommentKeyword(state, '[doge_金箍]');
+  SF.addCommentKeyword(state, '广告');
+  const persisted = JSON.parse(JSON.stringify(SF.normalizeState(state)));
+  const restored = SF.normalizeState(persisted);
+  assert.deepEqual(restored.commentKeywords, ['[doge_金箍]', '广告']);
+  const again = SF.normalizeState(JSON.parse(JSON.stringify(restored)));
+  assert.deepEqual(again.commentKeywords, ['[doge_金箍]', '广告']);
+});
+
+test('live type items always sort after non-live types', () => {
+  const items = [
+    { tag: '直播|点唱', count: 100, locked: false, lastSeen: 1 },
+    { tag: '广告', count: 1, locked: false, lastSeen: 1 },
+    { tag: '直播|主机游戏', count: 200, locked: false, lastSeen: 1 },
+    { tag: '视频', count: 500, locked: true, lastSeen: 1 },
+    { tag: '游戏', count: 50, locked: false, lastSeen: 2 }
+  ];
+  assert.deepEqual(
+    SF.sortTypeItems(items).map((item) => item.tag),
+    ['视频', '游戏', '广告', '直播|主机游戏', '直播|点唱']
+  );
+});
+
 test('block counts track all time and the rolling seven calendar days', () => {
   const state = SF.createDefaultState();
   const now = localTime(2026, 12, 15, 12, 0);
@@ -303,6 +460,11 @@ test('block counts track all time and the rolling seven calendar days', () => {
   assert.equal(SF.countRecentBlocks(state.stats, now, 7), 8);
   assert.equal(SF.countRecentBlocks(state.stats, now + DAY, 7), 8);
   assert.equal(SF.countRecentBlocks(state.stats, now + 7 * DAY, 7), 0);
+  assert.equal(SF.countTodayBlocks(state.stats, now), 5);
+  assert.equal(SF.countTodayBlocks(state.stats, now - 2 * DAY), 3);
+  assert.equal(SF.countTodayBlocks(state.stats, now - DAY), 0);
+  assert.equal(SF.countTodayBlocks(state.stats, now + DAY), 0);
+  assert.equal(SF.countTodayBlocks(null, now), 0);
   assert.equal(SF.localDateKey(now), '2026-12-15');
 });
 
@@ -503,4 +665,29 @@ test('history CSV import skips invalid rows and accepts headerless files', () =>
   assert.equal(SF.parseBeijingTime('not-a-time'), null);
   assert.equal(SF.formatBeijingTime(Date.UTC(2026, 11, 15, 5, 0, 0)), '2026-12-15 13:00:00');
   assert.equal(SF.localDateKey(now), '2026-12-15');
+});
+
+test('recent daily browse counts list only the last five days with data, newest first', () => {
+  const now = localTime(2026, 12, 15, 12, 0);
+  const todayKey = SF.localDateKey(now);
+  const store = {
+    daily: {
+      [SF.localDateKey(now - 5 * DAY)]: [[1, 1000]],
+      [SF.localDateKey(now - 4 * DAY)]: [[1, 1000], [2, 2000]],
+      [SF.localDateKey(now - 2 * DAY)]: [[1, 1000]],
+      [todayKey]: [[1, 1000], [2, 2000], [3, 3000], ['bad', 10]]
+    }
+  };
+  assert.equal(SF.DAILY_BROWSE_DAYS, 5);
+  assert.deepEqual(SF.getRecentDailyBrowseCounts(store, now), [
+    { dateKey: todayKey, count: 3 },
+    { dateKey: SF.localDateKey(now - 2 * DAY), count: 1 },
+    { dateKey: SF.localDateKey(now - 4 * DAY), count: 2 }
+  ]);
+  assert.deepEqual(SF.getRecentDailyBrowseCounts(null, now), []);
+  assert.deepEqual(SF.getRecentDailyBrowseCounts({}, now), []);
+  assert.deepEqual(SF.getRecentDailyBrowseCounts(store, now, 3), [
+    { dateKey: todayKey, count: 3 },
+    { dateKey: SF.localDateKey(now - 2 * DAY), count: 1 }
+  ]);
 });

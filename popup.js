@@ -46,8 +46,10 @@
       } else if (comboReady) {
         comboDetail = '只保留历史热度前 ' + state.comboTopPercent + '% 的视频';
       } else {
-        comboDetail = '样本不足 ' + SF.formatNumber(state.comboProfile.sampleCount)
-          + ' / ' + SF.formatNumber(SF.MIN_COMBO_SAMPLES) + '，暂不生效';
+        comboDetail = state.comboMinSamples > 0
+          ? '样本不足 ' + SF.formatNumber(state.comboProfile.sampleCount)
+            + ' / ' + SF.formatNumber(state.comboMinSamples) + '，暂不生效'
+          : '当前窗口还没有可用样本，暂不生效';
       }
       rules.push({
         icon: 'combo',
@@ -66,14 +68,16 @@
         active: state.enabled
       });
     }
-    if (state.blockedTags.length > 0) {
-      const shown = state.blockedTags.slice(0, 3).join('、');
-      const more = state.blockedTags.length > 3 ? ' 等 ' + state.blockedTags.length + ' 种' : '';
+    const blockedDetails = state.blockedTags.slice();
+    if (state.blockAllLive) blockedDetails.unshift('全部直播');
+    if (blockedDetails.length > 0) {
+      const shown = blockedDetails.slice(0, 3).join('、');
+      const more = blockedDetails.length > 3 ? ' 等 ' + blockedDetails.length + ' 种' : '';
       rules.push({
         icon: 'tags',
         title: '类型过滤',
         detail: shown + more,
-        fullDetail: state.blockedTags.join('、'),
+        fullDetail: blockedDetails.join('、'),
         active: state.enabled
       });
     }
@@ -92,6 +96,7 @@
 
   function hasActiveHidingRule() {
     if (state.blockedTags.length > 0) return true;
+    if (state.blockAllLive) return true;
     if (state.minViewsEnabled && state.minViews > 0) return true;
     return state.comboEnabled
       && state.comboProfile.ready
@@ -153,7 +158,10 @@
         if (state.comboEnabled && state.comboTopPercent >= SF.MAX_COMBO_TOP_PERCENT) {
           switchHint.textContent = '组合屏蔽为 100%，当前不会隐藏任何视频';
         } else if (state.comboEnabled && !state.comboProfile.ready) {
-          switchHint.textContent = '历史样本不足，组合屏蔽暂未生效';
+          switchHint.textContent = state.comboMinSamples > 0
+            ? '历史样本未达到启用门槛（' + SF.formatNumber(state.comboProfile.sampleCount)
+              + ' / ' + SF.formatNumber(state.comboMinSamples) + '），组合屏蔽暂未生效'
+            : '当前窗口还没有可用样本，组合屏蔽暂未生效';
         } else {
           switchHint.textContent = '当前没有会隐藏视频的规则';
         }
@@ -254,7 +262,15 @@
       if (!response || !response.ok) throw new Error('状态读取失败');
       return response.state;
     })
-    .catch(() => chrome.storage.local.get(SF.STORAGE_KEY).then((result) => result[SF.STORAGE_KEY]))
+    .catch(() => chrome.storage.local.get([SF.STORAGE_KEY, SF.COMMENT_KEYWORDS_KEY]).then((result) => {
+      const stored = result[SF.STORAGE_KEY];
+      const backup = result[SF.COMMENT_KEYWORDS_KEY];
+      if (stored && Array.isArray(backup) && backup.length > 0) {
+        const current = Array.isArray(stored.commentKeywords) ? stored.commentKeywords : [];
+        if (current.length === 0) return { ...stored, commentKeywords: backup };
+      }
+      return stored;
+    }))
     .then((value) => {
       state = SF.normalizeState(value);
       render();

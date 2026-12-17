@@ -6,6 +6,7 @@ importScripts('shared.js');
 const SF = self.BiliFilter;
 const STORAGE_KEY = SF.STORAGE_KEY;
 const VIDEO_SAMPLES_KEY = SF.VIDEO_SAMPLES_KEY;
+const COMMENT_KEYWORDS_KEY = SF.COMMENT_KEYWORDS_KEY;
 const DAILY_CLEANUP_ALARM = 'biliFilterDailyCleanup';
 const DAILY_CLEANUP_MINUTES = 24 * 60;
 
@@ -19,8 +20,27 @@ function enqueue(task) {
 }
 
 async function readState(now) {
-  const result = await chrome.storage.local.get(STORAGE_KEY);
-  return SF.normalizeState(result[STORAGE_KEY], now);
+  const result = await chrome.storage.local.get([STORAGE_KEY, COMMENT_KEYWORDS_KEY]);
+  const state = SF.normalizeState(result[STORAGE_KEY], now);
+  // Keep a second copy of the comment block list. If the main state record is
+  // ever lost or reset, the list is restored instead of silently emptying.
+  const backup = SF.normalizeState(
+    { commentKeywords: result[COMMENT_KEYWORDS_KEY] },
+    now
+  ).commentKeywords;
+  if (backup.length > 0) {
+    const keywords = state.commentKeywords.slice();
+    const keys = new Set(keywords.map(SF.normalizeCommentKeyword));
+    for (const keyword of backup) {
+      const key = SF.normalizeCommentKeyword(keyword);
+      if (!key || keys.has(key)) continue;
+      keys.add(key);
+      keywords.push(keyword);
+      if (keywords.length >= SF.MAX_COMMENT_KEYWORDS) break;
+    }
+    state.commentKeywords = keywords;
+  }
+  return state;
 }
 
 async function readSampleStore(now, retentionDays) {
@@ -30,7 +50,10 @@ async function readSampleStore(now, retentionDays) {
 
 async function writeState(state, sampleStore, now) {
   const normalized = SF.normalizeState(state, now);
-  const payload = { [STORAGE_KEY]: normalized };
+  const payload = {
+    [STORAGE_KEY]: normalized,
+    [COMMENT_KEYWORDS_KEY]: normalized.commentKeywords
+  };
   if (sampleStore !== undefined) {
     payload[VIDEO_SAMPLES_KEY] = SF.normalizeSampleStore(
       sampleStore,
@@ -44,8 +67,8 @@ async function writeState(state, sampleStore, now) {
 
 async function ensureInitialized() {
   const now = Date.now();
-  const result = await chrome.storage.local.get([STORAGE_KEY, VIDEO_SAMPLES_KEY]);
-  const state = SF.normalizeState(result[STORAGE_KEY], now);
+  const state = await readState(now);
+  const result = await chrome.storage.local.get(VIDEO_SAMPLES_KEY);
   const sampleStore = SF.normalizeSampleStore(
     result[VIDEO_SAMPLES_KEY],
     now,
@@ -57,11 +80,13 @@ async function ensureInitialized() {
     state.comboTopPercent,
     now,
     state.comboFormula,
-    state.retentionDays
+    state.retentionDays,
+    state.comboMinSamples
   );
   await chrome.storage.local.set({
     [STORAGE_KEY]: state,
-    [VIDEO_SAMPLES_KEY]: sampleStore
+    [VIDEO_SAMPLES_KEY]: sampleStore,
+    [COMMENT_KEYWORDS_KEY]: state.commentKeywords
   });
 }
 
@@ -76,7 +101,8 @@ async function cleanupExpiredData(now) {
       state.comboTopPercent,
       timestamp,
       state.comboFormula,
-      state.retentionDays
+      state.retentionDays,
+      state.comboMinSamples
     );
     return writeState(state, sampleStore, timestamp);
   });
@@ -103,7 +129,8 @@ function mutateWithComboProfile(mutator) {
       state.comboTopPercent,
       now,
       state.comboFormula,
-      state.retentionDays
+      state.retentionDays,
+      state.comboMinSamples
     );
     const normalized = await writeState(state, undefined, now);
     return { state: normalized, result };
@@ -121,10 +148,12 @@ async function refreshComboProfile() {
     state.comboTopPercent,
     now,
     state.comboFormula,
-    state.retentionDays
+    state.retentionDays,
+    state.comboMinSamples
   );
   const unchanged = previous.formulaVersion === next.formulaVersion
     && previous.sampleCount === next.sampleCount
+    && previous.minSamples === next.minSamples
     && previous.threshold === next.threshold
     && previous.ready === next.ready
     && previous.windowDays === next.windowDays
@@ -152,7 +181,8 @@ async function appendSamplesAndRefresh(samples, seenAt) {
     state.comboTopPercent,
     now,
     state.comboFormula,
-    state.retentionDays
+    state.retentionDays,
+    state.comboMinSamples
   );
   const normalized = await writeState(state, normalizedStore, now);
   return {
@@ -219,7 +249,8 @@ async function handleMessage(message, sender) {
           current.comboTopPercent,
           now,
           current.comboFormula,
-          current.retentionDays
+          current.retentionDays,
+          current.comboMinSamples
         );
         return writeState(current, emptyStore, now);
       });
@@ -248,7 +279,8 @@ async function handleMessage(message, sender) {
           normalizedCurrent.comboTopPercent,
           now,
           normalizedCurrent.comboFormula,
-          normalizedCurrent.retentionDays
+          normalizedCurrent.retentionDays,
+          normalizedCurrent.comboMinSamples
         );
         const normalized = await writeState(normalizedCurrent, sampleStore, now);
         return { state: normalized };
@@ -284,6 +316,14 @@ async function handleMessage(message, sender) {
       if (typeof message.enabled !== 'boolean') throw new Error('播放量规则状态无效');
       const { state } = await mutate((draft) => {
         draft.minViewsEnabled = message.enabled;
+      });
+      return { ok: true, state };
+    }
+
+    case 'setBlockAllLive': {
+      if (typeof message.enabled !== 'boolean') throw new Error('直播屏蔽状态无效');
+      const { state } = await mutate((draft) => {
+        draft.blockAllLive = message.enabled;
       });
       return { ok: true, state };
     }
@@ -337,6 +377,17 @@ async function handleMessage(message, sender) {
       return { ok: true, state };
     }
 
+    case 'setComboMinSamples': {
+      const value = Number(message.minSamples);
+      if (!Number.isSafeInteger(value) || value < 0) {
+        throw new Error('启用门槛必须是不小于 0 的整数');
+      }
+      const { state } = await mutateWithComboProfile((draft) => {
+        draft.comboMinSamples = value;
+      });
+      return { ok: true, state };
+    }
+
     case 'setComboFormula': {
       const validation = SF.validateHeatFormula(message.formula);
       if (!validation.ok) throw new Error(validation.error);
@@ -364,6 +415,11 @@ async function handleMessage(message, sender) {
 
     case 'removeBlockedTag': {
       const { state, result } = await mutate((draft) => SF.removeBlockedTag(draft, message.tag));
+      return { ok: true, state, removed: result };
+    }
+
+    case 'clearLiveBlocking': {
+      const { state, result } = await mutate((draft) => SF.clearLiveBlocking(draft));
       return { ok: true, state, removed: result };
     }
 
