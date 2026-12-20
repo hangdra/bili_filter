@@ -50,6 +50,25 @@
     comboReferenceGrid: byId('comboReferenceGrid'),
     comboReferenceBacktestNote: byId('comboReferenceBacktestNote'),
     comboReferenceRefresh: byId('comboReferenceRefresh'),
+    comboObserveData: byId('comboObserveData'),
+    comboObserveModal: byId('comboObserveModal'),
+    comboObserveClose: byId('comboObserveClose'),
+    comboObserveFullscreen: byId('comboObserveFullscreen'),
+    comboObserveSummary: byId('comboObserveSummary'),
+    comboObservePercent: byId('comboObservePercent'),
+    comboObservePercentValue: byId('comboObservePercentValue'),
+    comboObserveChart: byId('comboObserveChart'),
+    comboObserveCanvas: byId('comboObserveCanvas'),
+    comboObserveEmpty: byId('comboObserveEmpty'),
+    comboObserveTooltip: byId('comboObserveTooltip'),
+    comboObserveLegend: byId('comboObserveLegend'),
+    comboObserveZoomOut: byId('comboObserveZoomOut'),
+    comboObserveZoomIn: byId('comboObserveZoomIn'),
+    comboObserveReset: byId('comboObserveReset'),
+    comboObserveLog: byId('comboObserveLog'),
+    comboObserveSpin: byId('comboObserveSpin'),
+    comboObserveNote: byId('comboObserveNote'),
+    comboObserveCopyStatus: byId('comboObserveCopyStatus'),
     comboWindowMaxLabel: byId('comboWindowMaxLabel'),
     comboMinSamplesInput: byId('comboMinSamplesInput'),
     comboMinSamplesError: byId('comboMinSamplesError'),
@@ -139,6 +158,67 @@
   let commentBusy = false;
   let liveMenuOpen = false;
   let liveMenuCloseTimer = 0;
+
+  // ---------------------------------------------------------------------------
+  // Observation: 3D scatter of the stored history samples
+  // ---------------------------------------------------------------------------
+
+  const OBSERVE_DEFAULT_YAW = -0.74;
+  const OBSERVE_DEFAULT_PITCH = 0.46;
+  const OBSERVE_DEFAULT_ZOOM = 1;
+  const OBSERVE_ZOOM_MIN = 0.55;
+  const OBSERVE_ZOOM_MAX = 3.4;
+  const OBSERVE_PITCH_MIN = 0.08;
+  const OBSERVE_PITCH_MAX = 1.38;
+  const OBSERVE_KEEP_COLOR = 'rgba(31, 158, 119, 0.72)';
+  const OBSERVE_DROP_COLOR = 'rgba(233, 120, 79, 0.72)';
+  const OBSERVE_NEUTRAL_COLOR = 'rgba(126, 139, 156, 0.66)';
+  const observe = {
+    open: false,
+    points: [],
+    projected: [],
+    total: 0,
+    passed: 0,
+    dropped: 0,
+    threshold: null,
+    thresholdActive: false,
+    allPass: false,
+    ready: false,
+    formula: SF.DEFAULT_COMBO_FORMULA,
+    topPercent: SF.DEFAULT_COMBO_TOP_PERCENT,
+    windowDays: SF.DEFAULT_COMBO_WINDOW_DAYS,
+    windowCount: 0,
+    inWindowCount: 0,
+    observedAt: 0,
+    percentDraft: SF.DEFAULT_COMBO_TOP_PERCENT,
+    initialTopPercent: SF.DEFAULT_COMBO_TOP_PERCENT,
+    closeBusy: false,
+    yaw: OBSERVE_DEFAULT_YAW,
+    pitch: OBSERVE_DEFAULT_PITCH,
+    zoom: OBSERVE_DEFAULT_ZOOM,
+    logScale: true,
+    autoRotate: false,
+    hoverIndex: -1,
+    dragging: false,
+    pointerMoved: false,
+    pointerDownX: 0,
+    pointerDownY: 0,
+    pointerId: null,
+    lastX: 0,
+    lastY: 0,
+    pointerX: 0,
+    pointerY: 0,
+    width: 0,
+    height: 0,
+    dpr: 1,
+    frame: 0,
+    spinFrame: 0,
+    copyStatusTimer: 0,
+    copyStatusClearTimer: 0,
+    fullscreen: false,
+    lastFullscreenExitAt: 0,
+    resizeObserver: null
+  };
 
   // ---------------------------------------------------------------------------
   // Shared UI helpers
@@ -642,6 +722,1357 @@
       return item;
     });
     els.comboReferenceGrid.replaceChildren(...tiles);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Observation 3D scatter: data preparation
+  // ---------------------------------------------------------------------------
+
+  function collectObservationPoints(now) {
+    const compiled = SF.compileHeatFormula(state.comboFormula);
+    const evaluator = compiled.ok
+      ? compiled.evaluate
+      : SF.compileHeatFormula(SF.DEFAULT_COMBO_FORMULA).evaluate;
+    const topPercent = Number(observe.percentDraft) || Number(state.comboTopPercent) || 0;
+    let profile = state.comboProfile || {};
+    if (
+      dailyBrowseStoreLoaded
+      && topPercent !== Number(state.comboTopPercent)
+    ) {
+      profile = SF.computeComboProfile(
+        dailyBrowseStore,
+        state.comboWindowDays,
+        topPercent,
+        now,
+        state.comboFormula,
+        state.retentionDays,
+        state.comboMinSamples
+      );
+    }
+    const ready = !!(profile.ready && Number.isFinite(Number(profile.threshold)));
+    const allPass = ready && topPercent >= SF.MAX_COMBO_TOP_PERCENT;
+    const threshold = ready && !allPass ? Number(profile.threshold) : null;
+    const windowStart = Number(profile.windowStart) || 0;
+    const daily = dailyBrowseStore && dailyBrowseStore.daily
+      && typeof dailyBrowseStore.daily === 'object'
+      && !Array.isArray(dailyBrowseStore.daily)
+      ? dailyBrowseStore.daily
+      : {};
+    const points = [];
+    for (const list of Object.values(daily)) {
+      if (!Array.isArray(list)) continue;
+      for (const rawSample of list) {
+        const sample = SF.normalizeVideoSample(rawSample, now);
+        if (!sample) continue;
+        const score = evaluator(sample[1], sample[0]);
+        if (!Number.isFinite(score) || score < 0) continue;
+        points.push({
+          ageHours: sample[0],
+          days: sample[0] / 24,
+          views: sample[1],
+          seenAt: sample[2],
+          bvid: sample[3],
+          type: sample[4],
+          author: sample[5],
+          title: sample[6],
+          score,
+          keep: threshold === null ? (allPass ? true : null) : score >= threshold,
+          inWindow: windowStart <= 0 || sample[2] >= windowStart
+        });
+      }
+    }
+    points.sort((a, b) => {
+      if (a.seenAt !== b.seenAt) return a.seenAt - b.seenAt;
+      if (a.ageHours !== b.ageHours) return a.ageHours - b.ageHours;
+      if (a.bvid !== b.bvid) return a.bvid < b.bvid ? -1 : 1;
+      return a.views - b.views;
+    });
+    let passed = 0;
+    let dropped = 0;
+    let inWindowCount = 0;
+    for (const point of points) {
+      if (point.keep === true) passed += 1;
+      else if (point.keep === false) dropped += 1;
+      if (point.inWindow) inWindowCount += 1;
+    }
+    observe.points = points;
+    observe.total = points.length;
+    observe.passed = passed;
+    observe.dropped = dropped;
+    observe.ready = ready;
+    observe.allPass = allPass;
+    observe.threshold = threshold;
+    observe.thresholdActive = threshold !== null;
+    observe.formula = compiled.ok ? compiled.formula : state.comboFormula;
+    observe.topPercent = topPercent;
+    observe.windowDays = Number(profile.windowDays) || state.comboWindowDays;
+    observe.windowCount = Number(profile.sampleCount) || 0;
+    observe.inWindowCount = inWindowCount;
+    observe.hoverIndex = -1;
+    observe.projected = [];
+    hideObservationTooltip();
+  }
+
+  function refreshObservationData(now) {
+    if (!observe.open) return;
+    observe.observedAt = now || observe.observedAt || Date.now();
+    collectObservationPoints(observe.observedAt);
+    renderObservationSummary();
+    renderObservationLegend();
+    els.comboObserveEmpty.hidden = observe.total > 0;
+    els.comboObserveCanvas.setAttribute(
+      'aria-label',
+      '历史样本三维散点图，X 时间差，Y 观看量，Z 分割函数，共 '
+        + SF.formatNumber(observe.total) + ' 个点'
+    );
+    scheduleObservationDraw();
+  }
+
+  function clampObservationPercent(value) {
+    const number = Number(value);
+    if (!Number.isFinite(number)) return SF.DEFAULT_COMBO_TOP_PERCENT;
+    return Math.max(
+      SF.MIN_COMBO_TOP_PERCENT,
+      Math.min(SF.MAX_COMBO_TOP_PERCENT, Math.round(number))
+    );
+  }
+
+  function syncObservationPercentControl() {
+    const value = clampObservationPercent(observe.percentDraft);
+    els.comboObservePercent.value = String(value);
+    els.comboObservePercentValue.textContent = value + '%';
+    const range = SF.MAX_COMBO_TOP_PERCENT - SF.MIN_COMBO_TOP_PERCENT;
+    const fill = range > 0 ? ((value - SF.MIN_COMBO_TOP_PERCENT) / range) * 100 : 0;
+    els.comboObservePercent.style.setProperty('--fill', fill.toFixed(2) + '%');
+    els.comboObservePercent.setAttribute('aria-valuetext', value + '%');
+  }
+
+  function setObservationPercentDraft(value) {
+    const percent = clampObservationPercent(value);
+    if (percent === observe.percentDraft) {
+      syncObservationPercentControl();
+      return;
+    }
+    observe.percentDraft = percent;
+    syncObservationPercentControl();
+    refreshObservationData(observe.observedAt || Date.now());
+  }
+
+  function observationSummaryNode(parts) {
+    const span = document.createElement('span');
+    for (const part of parts) {
+      if (part === null || part === undefined) continue;
+      if (typeof part === 'object' && part.node) {
+        span.append(part.node);
+      } else if (typeof part === 'object' && part.strong) {
+        const strong = document.createElement('strong');
+        strong.textContent = part.strong;
+        span.append(strong);
+      } else if (typeof part === 'object' && part.code) {
+        const code = document.createElement('code');
+        code.textContent = part.code;
+        span.append(code);
+      } else if (typeof part === 'object' && part.className) {
+        const text = document.createElement('span');
+        text.className = part.className;
+        text.textContent = part.text || '';
+        span.append(text);
+      } else {
+        span.append(String(part));
+      }
+    }
+    return span;
+  }
+
+  function renderObservationSummary() {
+    const nodes = [];
+    nodes.push(observationSummaryNode([
+      '共 ', { strong: SF.formatNumber(observe.total) }, ' 条有效样本'
+    ]));
+    if (!observe.ready) {
+      nodes.push(observationSummaryNode([
+        { className: 'observe-summary-warn', text: '阈值未就绪：当前窗口样本不足，点的颜色不作保留 / 隐藏判断' }
+      ]));
+    } else if (observe.allPass) {
+      nodes.push(observationSummaryNode([
+        '当前保留前 ', { strong: observe.topPercent + '%' }, '：全部保留，不显示分割面'
+      ]));
+    } else {
+      nodes.push(observationSummaryNode([
+        '当前保留前 ', { strong: observe.topPercent + '%' },
+        ' · 阈值 ', { strong: formatHeat(observe.threshold) },
+        ' · 保留 ', { strong: SF.formatNumber(observe.passed) },
+        ' / 隐藏 ', { strong: SF.formatNumber(observe.dropped) }
+      ]));
+    }
+    nodes.push(observationSummaryNode([
+      '当前窗口 ', String(observe.windowDays), ' 天 · ',
+      { strong: SF.formatNumber(observe.windowCount) }, ' 条参与阈值'
+    ]));
+    if (observe.total !== observe.windowCount) {
+      nodes.push(observationSummaryNode([
+        '图中显示全部 ', { strong: SF.formatNumber(observe.total) }, ' 条（窗口外 ',
+        SF.formatNumber(Math.max(0, observe.total - observe.inWindowCount)), ' 条也按当前阈值着色）'
+      ]));
+    }
+    const formulaNode = document.createElement('span');
+    formulaNode.append('分割函数 ');
+    const code = document.createElement('code');
+    code.textContent = observe.formula;
+    formulaNode.append(code);
+    nodes.push(formulaNode);
+    if (observe.ready && !state.comboEnabled) {
+      nodes.push(observationSummaryNode([
+        { className: 'observe-summary-warn', text: '组合屏蔽当前关闭，颜色仅按当前公式阈值示意' }
+      ]));
+    }
+    els.comboObserveSummary.replaceChildren(...nodes);
+  }
+
+  function observationLegendItem(kind, label, count) {
+    const item = document.createElement('span');
+    item.className = 'observe-legend-item';
+    const dot = document.createElement('span');
+    dot.className = 'observe-legend-dot observe-legend-dot--' + kind;
+    dot.setAttribute('aria-hidden', 'true');
+    item.append(dot, label);
+    if (count !== null && count !== undefined) {
+      const strong = document.createElement('strong');
+      strong.className = 'observe-legend-strong';
+      strong.textContent = SF.formatNumber(count);
+      item.append(' ', strong, ' 条');
+    }
+    return item;
+  }
+
+  function renderObservationLegend() {
+    const items = [];
+    if (observe.ready) {
+      if (observe.allPass) {
+        items.push(observationLegendItem('keep', '全部保留（当前 100%）', observe.total));
+      } else {
+        items.push(observationLegendItem('keep', '保留（热度 ≥ 阈值）', observe.passed));
+        items.push(observationLegendItem('drop', '组合屏蔽（热度 < 阈值）', observe.dropped));
+        const plane = document.createElement('span');
+        plane.className = 'observe-legend-item';
+        const mark = document.createElement('span');
+        mark.className = 'observe-legend-plane';
+        mark.setAttribute('aria-hidden', 'true');
+        plane.append(mark, '分割面 z = 阈值 ', formatHeat(observe.threshold));
+        items.push(plane);
+      }
+    } else {
+      items.push(observationLegendItem('neutral', '阈值未就绪', observe.total));
+    }
+    els.comboObserveLegend.replaceChildren(...items);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Observation 3D scatter: axes, projection and canvas drawing
+  // ---------------------------------------------------------------------------
+
+  function observationTransform(kind, rawValue, logScale) {
+    let value = Number(rawValue);
+    if (!Number.isFinite(value) || value < 0) value = 0;
+    if (kind === 'x') {
+      const days = value / 24;
+      return logScale ? Math.log10(days + 8 / 24) : days;
+    }
+    return logScale ? Math.log10(value + 1) : value;
+  }
+
+  function makeObservationAxis(kind, rawValues, logScale) {
+    const mapped = [];
+    for (const rawValue of rawValues) {
+      const value = observationTransform(kind, rawValue, logScale);
+      if (Number.isFinite(value)) mapped.push(value);
+    }
+    let low = mapped.length ? Math.min(...mapped) : 0;
+    let high = mapped.length ? Math.max(...mapped) : 1;
+    if (!logScale) low = Math.min(low, 0);
+    if (!(high > low)) high = low + 1;
+    const padding = (high - low) * 0.055;
+    low -= padding;
+    high += padding;
+    if (!logScale && low < 0) low = 0;
+    return { kind, logScale, low, high };
+  }
+
+  function observationAxisPosition(axis, rawValue) {
+    const span = axis.high - axis.low || 1;
+    const mapped = observationTransform(axis.kind, rawValue, axis.logScale);
+    return Math.max(0, Math.min(1, (mapped - axis.low) / span));
+  }
+
+  function observationNiceTicks(low, high, targetCount) {
+    if (!(high > low)) return [low];
+    const rawStep = (high - low) / Math.max(2, targetCount);
+    const magnitude = Math.pow(10, Math.floor(Math.log10(rawStep)));
+    const fraction = rawStep / magnitude;
+    const multiplier = fraction >= 5 ? 10 : fraction >= 2 ? 5 : fraction >= 1 ? 2 : 1;
+    const step = multiplier * magnitude;
+    const ticks = [];
+    const start = Math.ceil(low / step - 1e-9) * step;
+    for (let value = start; value <= high + step * 1e-9; value += step) {
+      ticks.push(Math.abs(value) < step * 1e-9 ? 0 : value);
+      if (ticks.length > 40) break;
+    }
+    return ticks;
+  }
+
+  function formatObservationTick(kind, rawValue) {
+    if (kind === 'x') {
+      const days = rawValue / 24;
+      return String(Math.round(days * 100) / 100);
+    }
+    if (kind === 'y') return formatCompactViews(rawValue);
+    return formatHeat(rawValue);
+  }
+
+  function getObservationTicks(axis) {
+    const ticks = [];
+    const span = axis.high - axis.low || 1;
+    const pushTick = (raw, transformed, label) => {
+      const mapped = (transformed - axis.low) / span;
+      if (mapped < 0 || mapped > 1) return;
+      ticks.push({ raw, mapped, label });
+    };
+    if (axis.logScale) {
+      if (axis.kind === 'x') {
+        const dayTicks = [0.25, 1, 3, 7, 14, 30, 90, 180, 450, 720];
+        for (const days of dayTicks) {
+          const raw = days * 24;
+          const transformed = observationTransform('x', raw, true);
+          pushTick(raw, transformed, formatObservationTick('x', raw));
+        }
+      } else {
+        const from = Math.ceil(axis.low);
+        const to = Math.floor(axis.high);
+        for (let exponent = from; exponent <= to; exponent += 1) {
+          const raw = Math.pow(10, exponent);
+          const transformed = observationTransform(axis.kind, raw, true);
+          pushTick(raw, transformed, formatObservationTick(axis.kind, raw));
+        }
+      }
+    } else {
+      for (const mapped of observationNiceTicks(axis.low, axis.high, 6)) {
+        if (axis.kind === 'x') {
+          const raw = mapped * 24;
+          pushTick(raw, mapped, formatObservationTick('x', raw));
+        } else {
+          pushTick(mapped, mapped, formatObservationTick(axis.kind, mapped));
+        }
+      }
+    }
+    return ticks;
+  }
+
+  function projectObservation(nx, ny, nz) {
+    const x = (nx - 0.5) * 2;
+    const y = (ny - 0.5) * 2;
+    const z = (nz - 0.5) * 2;
+    const cosYaw = Math.cos(observe.yaw);
+    const sinYaw = Math.sin(observe.yaw);
+    const x1 = x * cosYaw - y * sinYaw;
+    const y1 = x * sinYaw + y * cosYaw;
+    const cosPitch = Math.cos(observe.pitch);
+    const sinPitch = Math.sin(observe.pitch);
+    const depth = y1 * cosPitch - z * sinPitch;
+    const up = y1 * sinPitch + z * cosPitch;
+    const focal = 5.4;
+    const perspective = focal / (focal + depth);
+    // Leave enough empty canvas around the cube for the outside percentage
+    // badge on narrow layouts (even with the threshold slider taking height).
+    const heightRatio = observe.width < 520 ? 0.23 : 0.27;
+    const base = Math.min(observe.width * 0.30, observe.height * heightRatio) * observe.zoom;
+    return {
+      x: observe.width * 0.5 + x1 * base * perspective,
+      y: observe.height * 0.44 - up * base * perspective,
+      depth,
+      perspective
+    };
+  }
+
+  function observationCanvasText(ctx, text, x, y, options) {
+    const opts = options || {};
+    ctx.save();
+    ctx.font = opts.font || '11px "PingFang SC", "Microsoft YaHei", system-ui, sans-serif';
+    ctx.textAlign = opts.align || 'center';
+    ctx.textBaseline = opts.baseline || 'middle';
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(255, 253, 253, 0.92)';
+    ctx.lineWidth = opts.halo || 3;
+    ctx.strokeText(text, x, y);
+    ctx.fillStyle = opts.color || '#7c6c74';
+    ctx.fillText(text, x, y);
+    ctx.restore();
+  }
+
+  function traceObservationRoundRect(ctx, x, y, width, height, radius) {
+    const r = Math.min(radius, width / 2, height / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + width, y, x + width, y + height, r);
+    ctx.arcTo(x + width, y + height, x, y + height, r);
+    ctx.arcTo(x, y + height, x, y, r);
+    ctx.arcTo(x, y, x + width, y, r);
+    ctx.closePath();
+  }
+
+  function drawObservation() {
+    observe.frame = 0;
+    if (!observe.open) return;
+    const canvas = els.comboObserveCanvas;
+    const ctx = canvas.getContext('2d');
+    const width = observe.width;
+    const height = observe.height;
+    if (!ctx || width <= 0 || height <= 0) return;
+    ctx.setTransform(observe.dpr, 0, 0, observe.dpr, 0, 0);
+    ctx.clearRect(0, 0, width, height);
+    if (observe.points.length === 0) {
+      observe.projected = [];
+      return;
+    }
+
+    const axes = {
+      x: makeObservationAxis('x', observe.points.map((point) => point.ageHours), observe.logScale),
+      y: makeObservationAxis('y', observe.points.map((point) => point.views), observe.logScale),
+      z: makeObservationAxis(
+        'z',
+        observe.points.map((point) => point.score).concat(
+          observe.threshold === null ? [] : [observe.threshold]
+        ),
+        observe.logScale
+      )
+    };
+    const ticks = {
+      x: getObservationTicks(axes.x),
+      y: getObservationTicks(axes.y),
+      z: getObservationTicks(axes.z)
+    };
+    const segment = (from, to, style, lineWidth, dash) => {
+      ctx.save();
+      ctx.strokeStyle = style;
+      ctx.lineWidth = lineWidth || 1;
+      if (dash) ctx.setLineDash(dash);
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.lineTo(to.x, to.y);
+      ctx.stroke();
+      ctx.restore();
+    };
+    const project3 = (x, y, z) => projectObservation(x, y, z);
+    const corner = (x, y, z) => project3(x, y, z);
+
+    // Cube edges and the three coordinate axes at the origin corner.
+    const cubeEdgeColor = 'rgba(164, 137, 151, 0.22)';
+    for (let a = 0; a < 2; a += 1) {
+      for (let b = 0; b < 2; b += 1) {
+        segment(corner(0, a, b), corner(1, a, b), cubeEdgeColor, 1);
+        segment(corner(a, 0, b), corner(a, 1, b), cubeEdgeColor, 1);
+        segment(corner(a, b, 0), corner(a, b, 1), cubeEdgeColor, 1);
+      }
+    }
+    // Floor grid at the bottom z plane.
+    for (const tick of ticks.x) {
+      segment(corner(tick.mapped, 0, 0), corner(tick.mapped, 1, 0), 'rgba(172, 146, 159, 0.16)', 1);
+    }
+    for (const tick of ticks.y) {
+      segment(corner(0, tick.mapped, 0), corner(1, tick.mapped, 0), 'rgba(172, 146, 159, 0.16)', 1);
+    }
+    segment(corner(0, 0, 0), corner(1, 0, 0), '#e04b82', 2.2);
+    segment(corner(0, 0, 0), corner(0, 1, 0), '#0099d6', 2.2);
+    segment(corner(0, 0, 0), corner(0, 0, 1), '#8a5cdb', 2.2);
+
+    // The dividing plane: z = threshold.
+    if (observe.threshold !== null) {
+      const nz = observationAxisPosition(axes.z, observe.threshold);
+      ctx.save();
+      ctx.beginPath();
+      const planeCorners = [
+        corner(0, 0, nz), corner(1, 0, nz), corner(1, 1, nz), corner(0, 1, nz)
+      ];
+      ctx.moveTo(planeCorners[0].x, planeCorners[0].y);
+      for (let i = 1; i < planeCorners.length; i += 1) {
+        ctx.lineTo(planeCorners[i].x, planeCorners[i].y);
+      }
+      ctx.closePath();
+      ctx.fillStyle = 'rgba(154, 99, 206, 0.075)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(154, 99, 206, 0.72)';
+      ctx.lineWidth = 1.3;
+      ctx.setLineDash([5, 4]);
+      ctx.stroke();
+      ctx.restore();
+      for (const tick of ticks.x) {
+        segment(corner(tick.mapped, 0, nz), corner(tick.mapped, 1, nz), 'rgba(154, 99, 206, 0.13)', 1);
+      }
+      for (const tick of ticks.y) {
+        segment(corner(0, tick.mapped, nz), corner(1, tick.mapped, nz), 'rgba(154, 99, 206, 0.13)', 1);
+      }
+    }
+
+    const projected = new Array(observe.points.length);
+    for (let index = 0; index < observe.points.length; index += 1) {
+      const point = observe.points[index];
+      projected[index] = project3(
+        observationAxisPosition(axes.x, point.ageHours),
+        observationAxisPosition(axes.y, point.views),
+        observationAxisPosition(axes.z, point.score)
+      );
+    }
+    observe.projected = projected;
+    const order = projected.map((_, index) => index).sort(
+      (a, b) => projected[b].depth - projected[a].depth
+    );
+    for (const index of order) {
+      if (index === observe.hoverIndex) continue;
+      const point = observe.points[index];
+      const at = projected[index];
+      const radius = Math.max(1.7, 2.45 * Math.sqrt(observe.zoom) * at.perspective);
+      ctx.beginPath();
+      ctx.arc(at.x, at.y, radius, 0, Math.PI * 2);
+      ctx.fillStyle = point.keep === true
+        ? OBSERVE_KEEP_COLOR
+        : point.keep === false
+          ? OBSERVE_DROP_COLOR
+          : OBSERVE_NEUTRAL_COLOR;
+      ctx.fill();
+    }
+    if (observe.hoverIndex >= 0 && observe.hoverIndex < observe.points.length) {
+      const point = observe.points[observe.hoverIndex];
+      const at = projected[observe.hoverIndex];
+      const ringColor = point.keep === true
+        ? '#0b7b5e'
+        : point.keep === false
+          ? '#b75630'
+          : '#5d6a7d';
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(at.x, at.y, 7.2, 0, Math.PI * 2);
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.96)';
+      ctx.lineWidth = 4;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(at.x, at.y, 7.2, 0, Math.PI * 2);
+      ctx.strokeStyle = ringColor;
+      ctx.lineWidth = 2;
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(at.x, at.y, 2.9, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.restore();
+    }
+
+    // Tick labels and axis names, drawn last so they remain readable above the cloud.
+    const tickFont = '10.5px "PingFang SC", system-ui, sans-serif';
+    const cubeCenter = project3(0.5, 0.5, 0.5);
+    const placeOutside = (at, text, font, extraGap, flip) => {
+      ctx.save();
+      ctx.font = font;
+      const textWidth = ctx.measureText(text).width;
+      ctx.restore();
+      let dx = at.x - cubeCenter.x;
+      let dy = at.y - cubeCenter.y;
+      const length = Math.hypot(dx, dy) || 1;
+      dx /= length;
+      dy /= length;
+      if (flip) {
+        dx = -dx;
+        dy = -dy;
+      }
+      const gap = 5 + (extraGap || 0);
+      return {
+        x: at.x + dx * (gap + Math.abs(dx) * textWidth / 2),
+        y: at.y + dy * (gap + Math.abs(dy) * 7)
+      };
+    };
+    const placedLabels = [];
+    if (observe.threshold !== null && observe.total > 0) {
+      const nz = observationAxisPosition(axes.z, observe.threshold);
+      const planeCenter = project3(0.5, 0.5, nz);
+      const planePoints = [
+        corner(0, 0, nz), corner(1, 0, nz), corner(1, 1, nz), corner(0, 1, nz)
+      ];
+      const dropText = '屏蔽 ' + SF.formatPercent((observe.dropped / observe.total) * 100);
+      const keepText = '保留 ' + SF.formatPercent((observe.passed / observe.total) * 100);
+      const badgeFont = '700 12px "PingFang SC", system-ui, sans-serif';
+      const badgePadX = 9;
+      const badgeHeight = 24;
+      ctx.save();
+      ctx.font = badgeFont;
+      const dropWidth = ctx.measureText(dropText).width;
+      const keepWidth = ctx.measureText(keepText).width;
+      const separatorWidth = 10;
+      const badgeWidth = badgePadX * 2 + dropWidth + separatorWidth + keepWidth;
+      let cubeLeft = Infinity;
+      let cubeRight = -Infinity;
+      let cubeTop = Infinity;
+      let cubeBottom = -Infinity;
+      for (const cubeX of [0, 1]) {
+        for (const cubeY of [0, 1]) {
+          for (const cubeZ of [0, 1]) {
+            const at = corner(cubeX, cubeY, cubeZ);
+            cubeLeft = Math.min(cubeLeft, at.x);
+            cubeRight = Math.max(cubeRight, at.x);
+            cubeTop = Math.min(cubeTop, at.y);
+            cubeBottom = Math.max(cubeBottom, at.y);
+          }
+        }
+      }
+      const badgeGap = 12;
+      const edge = 6;
+      const clampBadgeX = (value) => Math.max(edge, Math.min(width - badgeWidth - edge, value));
+      const clampBadgeY = (value) => Math.max(edge, Math.min(height - badgeHeight - edge, value));
+      const rightX = cubeRight + badgeGap;
+      const leftX = cubeLeft - badgeGap - badgeWidth;
+      const rightFits = rightX + badgeWidth <= width - edge;
+      const leftFits = leftX >= edge;
+      let badgeX;
+      let badgeY;
+      let leaderFrom = planeCenter;
+      let leaderTo;
+      let side = 'right';
+      if (rightFits || leftFits) {
+        const useRight = rightFits && (!leftFits || (width - cubeRight) >= cubeLeft);
+        side = useRight ? 'right' : 'left';
+        badgeX = useRight ? rightX : leftX;
+        badgeY = clampBadgeY(planeCenter.y - badgeHeight / 2);
+        leaderFrom = planePoints.reduce((best, point) => (
+          useRight ? point.x > best.x : point.x < best.x
+        ) ? point : best, planePoints[0]);
+        leaderTo = {
+          x: useRight ? badgeX : badgeX + badgeWidth,
+          y: badgeY + badgeHeight / 2
+        };
+      } else {
+        const topY = cubeTop - badgeGap - badgeHeight;
+        const bottomY = cubeBottom + badgeGap;
+        const topFits = topY >= edge;
+        const bottomFits = bottomY + badgeHeight <= height - edge;
+        if (topFits || bottomFits) {
+          const useTop = topFits && (!bottomFits || cubeTop > height - cubeBottom);
+          side = useTop ? 'top' : 'bottom';
+          badgeX = clampBadgeX(planeCenter.x - badgeWidth / 2);
+          badgeY = useTop ? topY : bottomY;
+          leaderFrom = planePoints.reduce((best, point) => (
+            useTop ? point.y < best.y : point.y > best.y
+          ) ? point : best, planePoints[0]);
+          leaderTo = {
+            x: badgeX + badgeWidth / 2,
+            y: useTop ? badgeY + badgeHeight : badgeY
+          };
+        } else {
+          const useRight = width - cubeRight >= cubeLeft;
+          side = useRight ? 'right' : 'left';
+          badgeX = clampBadgeX(useRight ? rightX : leftX);
+          badgeY = clampBadgeY(planeCenter.y - badgeHeight / 2);
+          leaderFrom = planePoints.reduce((best, point) => (
+            useRight ? point.x > best.x : point.x < best.x
+          ) ? point : best, planePoints[0]);
+          leaderTo = {
+            x: useRight ? badgeX : badgeX + badgeWidth,
+            y: badgeY + badgeHeight / 2
+          };
+        }
+        void side;
+      }
+      ctx.save();
+      ctx.strokeStyle = 'rgba(154, 99, 206, 0.5)';
+      ctx.lineWidth = 1;
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(leaderFrom.x, leaderFrom.y);
+      ctx.lineTo(leaderTo.x, leaderTo.y);
+      ctx.stroke();
+      ctx.restore();
+      traceObservationRoundRect(ctx, badgeX, badgeY, badgeWidth, badgeHeight, 12);
+      ctx.fillStyle = 'rgba(255, 252, 253, 0.93)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(154, 99, 206, 0.62)';
+      ctx.lineWidth = 1.2;
+      ctx.stroke();
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      const textY = badgeY + badgeHeight / 2 + 0.5;
+      ctx.fillStyle = '#b7542d';
+      ctx.fillText(dropText, badgeX + badgePadX, textY);
+      ctx.fillStyle = '#a2949d';
+      ctx.fillText('·', badgeX + badgePadX + dropWidth + separatorWidth / 2 - 2, textY);
+      ctx.fillStyle = '#147554';
+      ctx.fillText(keepText, badgeX + badgePadX + dropWidth + separatorWidth, textY);
+      ctx.restore();
+      placedLabels.push({
+        x: badgeX,
+        y: badgeY,
+        w: badgeWidth,
+        h: badgeHeight
+      });
+    }
+    const drawPlacedLabel = (text, at, color) => {
+      const pos = placeOutside(at, text, tickFont, 0);
+      ctx.save();
+      ctx.font = tickFont;
+      const textWidth = ctx.measureText(text).width;
+      ctx.restore();
+      const box = { x: pos.x - textWidth / 2 - 2, y: pos.y - 7, w: textWidth + 4, h: 14 };
+      if (box.x < 3 || box.y < 3 || box.x + box.w > width - 3 || box.y + box.h > height - 3) return;
+      for (const other of placedLabels) {
+        if (box.x < other.x + other.w && box.x + box.w > other.x
+          && box.y < other.y + other.h && box.y + box.h > other.y) return;
+      }
+      placedLabels.push(box);
+      observationCanvasText(ctx, text, pos.x, pos.y, {
+        align: 'center', baseline: 'middle', color, font: tickFont
+      });
+    };
+    if (observe.logScale) {
+      ctx.save();
+      ctx.font = tickFont;
+      const noteWidth = ctx.measureText('X / Y / Z 对数轴').width;
+      ctx.restore();
+      placedLabels.push({
+        x: width - 12 - noteWidth - 2,
+        y: 8,
+        w: noteWidth + 4,
+        h: 15
+      });
+    }
+    const axisTitleFont = '700 12.5px "PingFang SC", system-ui, sans-serif';
+    const placeAxisTitle = (text, color, kind) => {
+      ctx.save();
+      ctx.font = axisTitleFont;
+      const textWidth = ctx.measureText(text).width;
+      ctx.restore();
+      const anchors = [0.66, 0.54, 0.78, 0.42, 0.88, 0.30, 1, 0];
+      const gaps = [10, 16, 22, 30, 38];
+      for (const flip of [false, true]) {
+        for (const anchor of anchors) {
+          const at = kind === 'x'
+            ? corner(anchor, 0, 0)
+            : kind === 'y'
+              ? corner(0, anchor, 0)
+              : corner(0, 0, anchor);
+          for (const gap of gaps) {
+            const pos = placeOutside(at, text, axisTitleFont, gap, flip);
+            const box = { x: pos.x - textWidth / 2 - 3, y: pos.y - 8, w: textWidth + 6, h: 16 };
+            if (box.x < 4 || box.y < 4 || box.x + box.w > width - 4 || box.y + box.h > height - 4) continue;
+            let collides = false;
+            for (const other of placedLabels) {
+              if (box.x < other.x + other.w && box.x + box.w > other.x
+                && box.y < other.y + other.h && box.y + box.h > other.y) {
+                collides = true;
+                break;
+              }
+            }
+            if (collides) continue;
+            placedLabels.push(box);
+            observationCanvasText(ctx, text, pos.x, pos.y, {
+              align: 'center', baseline: 'middle', color, font: axisTitleFont, halo: 4
+            });
+            return true;
+          }
+        }
+      }
+      return false;
+    };
+    placeAxisTitle('X 时间差', '#c23e70', 'x');
+    placeAxisTitle('Y 观看量', '#007ba8', 'y');
+    placeAxisTitle('Z 分割函数', '#6f4ab5', 'z');
+    for (const tick of ticks.x) {
+      if (width < 640 && observe.logScale
+        && tick.raw !== 24 * 1 && tick.raw !== 24 * 7 && tick.raw !== 24 * 30 && tick.raw !== 24 * 180) continue;
+      drawPlacedLabel(tick.label, corner(tick.mapped, 0, 0), '#b34a72');
+    }
+    for (const tick of ticks.y) {
+      drawPlacedLabel(tick.label, corner(0, tick.mapped, 0), '#057dae');
+    }
+    for (const tick of ticks.z) {
+      if (width < 640 && observe.logScale
+        && tick.raw !== 1 && tick.raw !== 100 && tick.raw !== 10000) continue;
+      drawPlacedLabel(tick.label, corner(0, 0, tick.mapped), '#7150b8');
+    }
+    if (observe.logScale) {
+      observationCanvasText(ctx, 'X / Y / Z 对数轴', width - 12, 15, {
+        align: 'right', baseline: 'middle', color: '#a3979e', font: tickFont
+      });
+    }
+  }
+
+  function scheduleObservationDraw() {
+    if (!observe.open || observe.frame) return;
+    observe.frame = window.requestAnimationFrame(drawObservation);
+  }
+
+  function resizeObservationCanvas() {
+    if (!observe.open) return;
+    const rect = els.comboObserveCanvas.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    observe.width = Math.max(1, Math.round(rect.width));
+    observe.height = Math.max(1, Math.round(rect.height));
+    observe.dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const pixelWidth = Math.max(1, Math.round(observe.width * observe.dpr));
+    const pixelHeight = Math.max(1, Math.round(observe.height * observe.dpr));
+    if (els.comboObserveCanvas.width !== pixelWidth || els.comboObserveCanvas.height !== pixelHeight) {
+      els.comboObserveCanvas.width = pixelWidth;
+      els.comboObserveCanvas.height = pixelHeight;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Observation 3D scatter: tooltip, rotation, zoom and modal lifecycle
+  // ---------------------------------------------------------------------------
+
+  function hideObservationTooltip() {
+    observe.hoverIndex = -1;
+    els.comboObserveTooltip.hidden = true;
+  }
+
+  function observationTooltipRow(label, value) {
+    const row = document.createElement('div');
+    row.className = 'observe-tip-row';
+    const name = document.createElement('span');
+    name.className = 'observe-tip-label';
+    name.textContent = label;
+    const data = document.createElement('span');
+    data.className = 'observe-tip-value';
+    data.textContent = value === null || value === undefined || value === '' ? '—' : String(value);
+    row.append(name, data);
+    return row;
+  }
+
+  function renderObservationTooltip(index) {
+    const point = observe.points[index];
+    if (!point) return;
+    const tooltip = els.comboObserveTooltip;
+    const head = document.createElement('div');
+    head.className = 'observe-tip-head';
+    const badge = document.createElement('span');
+    badge.className = 'observe-tip-badge '
+      + (point.keep === true ? 'is-keep' : point.keep === false ? 'is-drop' : 'is-neutral');
+    badge.textContent = point.keep === true ? '保留' : point.keep === false ? '组合屏蔽' : '未判定';
+    const heat = document.createElement('span');
+    heat.className = 'observe-tip-heat';
+    heat.textContent = '热度分 ' + formatHeat(point.score);
+    head.append(badge, heat);
+    const rows = document.createElement('div');
+    rows.className = 'observe-tip-rows';
+    const days = Math.round(point.days * 1000000) / 1000000;
+    if (point.title) rows.append(observationTooltipRow('视频标题', point.title));
+    rows.append(
+      observationTooltipRow('距发布天数', days + ' 天'),
+      observationTooltipRow('刷到时播放量', SF.formatNumber(point.views)),
+      observationTooltipRow('导出时间（北京时间）', SF.formatBeijingTime(observe.observedAt)),
+      observationTooltipRow('刷到视频时间', SF.formatBeijingTime(point.seenAt)),
+      observationTooltipRow('BV号', point.bvid),
+      observationTooltipRow('类型', point.type),
+      observationTooltipRow('UP主名称', point.author)
+    );
+    if (observe.threshold !== null && observe.threshold > 0) {
+      rows.append(observationTooltipRow(
+        '热度 / 阈值',
+        (point.score / observe.threshold).toFixed(2) + '×'
+      ));
+    }
+    if (!point.inWindow) rows.append(observationTooltipRow('当前窗口内', '否'));
+    tooltip.replaceChildren(head, rows);
+    tooltip.hidden = false;
+  }
+
+  function positionObservationTooltip(pointerX, pointerY) {
+    const tooltip = els.comboObserveTooltip;
+    if (tooltip.hidden) return;
+    const margin = 8;
+    const gap = 14;
+    const tipWidth = tooltip.offsetWidth;
+    const tipHeight = tooltip.offsetHeight;
+    let left = pointerX + gap;
+    if (left + tipWidth > observe.width - margin) left = pointerX - tipWidth - gap;
+    if (left < margin) left = margin;
+    let top = pointerY + gap;
+    if (top + tipHeight > observe.height - margin) top = pointerY - tipHeight - gap;
+    if (top < margin) top = margin;
+    tooltip.style.left = Math.round(left) + 'px';
+    tooltip.style.top = Math.round(top) + 'px';
+  }
+
+  function updateObservationHover(pointerX, pointerY) {
+    if (observe.dragging || observe.points.length === 0) return;
+    observe.pointerX = pointerX;
+    observe.pointerY = pointerY;
+    let found = -1;
+    let bestDistance = Infinity;
+    let bestDepth = Infinity;
+    for (let index = 0; index < observe.projected.length; index += 1) {
+      const at = observe.projected[index];
+      if (!at) continue;
+      const dx = pointerX - at.x;
+      const dy = pointerY - at.y;
+      const distance = dx * dx + dy * dy;
+      const hitRadius = Math.max(7, 3.3 * Math.sqrt(observe.zoom) * at.perspective);
+      if (distance > hitRadius * hitRadius) continue;
+      if (distance < bestDistance - 0.01 || (Math.abs(distance - bestDistance) <= 0.01 && at.depth < bestDepth)) {
+        bestDistance = distance;
+        bestDepth = at.depth;
+        found = index;
+      }
+    }
+    if (found !== observe.hoverIndex) {
+      observe.hoverIndex = found;
+      if (found >= 0) {
+        renderObservationTooltip(found);
+        positionObservationTooltip(pointerX, pointerY);
+      } else {
+        els.comboObserveTooltip.hidden = true;
+      }
+      scheduleObservationDraw();
+    } else if (found >= 0) {
+      positionObservationTooltip(pointerX, pointerY);
+    }
+  }
+
+  function stopObservationSpin() {
+    if (observe.spinFrame) {
+      window.cancelAnimationFrame(observe.spinFrame);
+      observe.spinFrame = 0;
+    }
+  }
+
+  function observationSpinFrame() {
+    observe.spinFrame = 0;
+    if (!observe.open || !observe.autoRotate) return;
+    observe.yaw += 0.0045;
+    drawObservation();
+    observe.spinFrame = window.requestAnimationFrame(observationSpinFrame);
+  }
+
+  function setObservationAutoRotate(enabled) {
+    observe.autoRotate = !!enabled;
+    els.comboObserveSpin.checked = observe.autoRotate;
+    if (observe.autoRotate) {
+      if (!observe.spinFrame) observe.spinFrame = window.requestAnimationFrame(observationSpinFrame);
+    } else {
+      stopObservationSpin();
+    }
+  }
+
+  function resetObservationView() {
+    observe.yaw = OBSERVE_DEFAULT_YAW;
+    observe.pitch = OBSERVE_DEFAULT_PITCH;
+    observe.zoom = OBSERVE_DEFAULT_ZOOM;
+    hideObservationTooltip();
+    scheduleObservationDraw();
+  }
+
+  function clampObservationZoom(zoom) {
+    return Math.max(OBSERVE_ZOOM_MIN, Math.min(OBSERVE_ZOOM_MAX, zoom));
+  }
+
+  function clampObservationPitch(pitch) {
+    return Math.max(OBSERVE_PITCH_MIN, Math.min(OBSERVE_PITCH_MAX, pitch));
+  }
+
+  function applyObservationPointerPosition(event) {
+    const rect = els.comboObserveCanvas.getBoundingClientRect();
+    return {
+      x: event.clientX - rect.left,
+      y: event.clientY - rect.top
+    };
+  }
+
+  function getObservationFullscreenElement() {
+    return document.fullscreenElement || document.webkitFullscreenElement || null;
+  }
+
+  function isObservationFullscreen() {
+    return getObservationFullscreenElement() === els.comboObserveModal;
+  }
+
+  function syncObservationFullscreenUi() {
+    const fullscreen = isObservationFullscreen();
+    const changed = observe.fullscreen !== fullscreen;
+    if (observe.fullscreen && !fullscreen) observe.lastFullscreenExitAt = Date.now();
+    observe.fullscreen = fullscreen;
+    els.comboObserveFullscreen.setAttribute('aria-label', fullscreen ? '退出全屏' : '全屏显示');
+    els.comboObserveFullscreen.title = fullscreen ? '退出全屏（Esc）' : '全屏显示';
+    const enterIcon = els.comboObserveFullscreen.querySelector('.observe-fullscreen-enter');
+    const exitIcon = els.comboObserveFullscreen.querySelector('.observe-fullscreen-exit');
+    if (enterIcon) enterIcon.hidden = fullscreen;
+    if (exitIcon) exitIcon.hidden = !fullscreen;
+    if (changed) {
+      window.requestAnimationFrame(() => {
+        if (!observe.open) return;
+        resizeObservationCanvas();
+        scheduleObservationDraw();
+      });
+    }
+  }
+
+  function enterObservationFullscreen() {
+    const target = els.comboObserveModal;
+    const request = target.requestFullscreen || target.webkitRequestFullscreen;
+    if (!request) {
+      showObservationCopyStatus('当前浏览器不支持全屏显示', true);
+      return;
+    }
+    try {
+      const result = request.call(target);
+      if (result && typeof result.catch === 'function') {
+        result.catch(() => showObservationCopyStatus('无法进入全屏，请重试', true));
+      }
+    } catch (error) {
+      showObservationCopyStatus('无法进入全屏，请重试', true);
+    }
+  }
+
+  function exitObservationFullscreen() {
+    if (!isObservationFullscreen()) return;
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (!exit) return;
+    try {
+      const result = exit.call(document);
+      if (result && typeof result.catch === 'function') result.catch(() => {});
+    } catch (error) {
+      // The browser can exit fullscreen itself when the dialog is hidden.
+    }
+  }
+
+  function toggleObservationFullscreen() {
+    if (isObservationFullscreen()) exitObservationFullscreen();
+    else enterObservationFullscreen();
+  }
+
+  function showObservationCopyStatus(message, isError) {
+    window.clearTimeout(observe.copyStatusTimer);
+    window.clearTimeout(observe.copyStatusClearTimer);
+    observe.copyStatusTimer = 0;
+    observe.copyStatusClearTimer = 0;
+    if (!message) {
+      els.comboObserveCopyStatus.classList.remove('is-visible', 'is-error');
+      els.comboObserveCopyStatus.textContent = '';
+      return;
+    }
+    els.comboObserveCopyStatus.textContent = message;
+    els.comboObserveCopyStatus.classList.toggle('is-error', Boolean(isError));
+    els.comboObserveCopyStatus.classList.add('is-visible');
+    // The status is an absolutely positioned toast. Fade it out without
+    // changing the flow height of the dialog (which would make the chart jump).
+    observe.copyStatusTimer = window.setTimeout(() => {
+      observe.copyStatusTimer = 0;
+      els.comboObserveCopyStatus.classList.remove('is-visible');
+      observe.copyStatusClearTimer = window.setTimeout(() => {
+        observe.copyStatusClearTimer = 0;
+        els.comboObserveCopyStatus.textContent = '';
+        els.comboObserveCopyStatus.classList.remove('is-error');
+      }, 260);
+    }, 2000);
+  }
+
+  function copyObservationTextFallback(text) {
+    const textarea = document.createElement('textarea');
+    textarea.value = text;
+    textarea.setAttribute('readonly', '');
+    textarea.style.position = 'fixed';
+    textarea.style.left = '-9999px';
+    textarea.style.top = '0';
+    els.comboObserveModal.append(textarea);
+    textarea.select();
+    let copied = false;
+    try {
+      copied = document.execCommand('copy');
+    } catch (error) {
+      copied = false;
+    }
+    textarea.remove();
+    return copied;
+  }
+
+  async function copyObservationBvid(index) {
+    const point = observe.points[index];
+    if (!point) return;
+    if (!point.bvid) {
+      showObservationCopyStatus('这个点没有记录 BV 号', true);
+      return;
+    }
+    let copied = false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(point.bvid);
+        copied = true;
+      }
+    } catch (error) {
+      copied = false;
+    }
+    if (!copied) copied = copyObservationTextFallback(point.bvid);
+    if (copied) {
+      showObservationCopyStatus('已复制 BV 号：' + point.bvid);
+    } else {
+      showObservationCopyStatus('复制失败，请检查剪贴板权限后重试', true);
+    }
+  }
+
+  function openObservationModal() {
+    if (observe.open) return;
+    observe.open = true;
+    observe.observedAt = Date.now();
+    observe.hoverIndex = -1;
+    observe.lastFullscreenExitAt = 0;
+    observe.closeBusy = false;
+    observe.initialTopPercent = state.comboTopPercent;
+    observe.percentDraft = state.comboTopPercent;
+    syncObservationPercentControl();
+    els.comboObserveModal.hidden = false;
+    document.body.classList.add('observe-open');
+    showObservationCopyStatus('');
+    syncObservationFullscreenUi();
+    els.comboObserveTooltip.hidden = true;
+    refreshObservationData(observe.observedAt);
+    window.requestAnimationFrame(() => {
+      if (!observe.open) return;
+      resizeObservationCanvas();
+      scheduleObservationDraw();
+    });
+    els.comboObserveClose.focus();
+    chrome.storage.local.get(SF.VIDEO_SAMPLES_KEY).then((result) => {
+      if (!observe.open) return;
+      dailyBrowseStore = result[SF.VIDEO_SAMPLES_KEY] || null;
+      dailyBrowseStoreLoaded = true;
+      dailyBrowseSignature = '';
+      renderDailyBrowse();
+      renderComboReference();
+      refreshObservationData(observe.observedAt);
+    }).catch(() => {});
+  }
+
+  function forceCloseObservationModal() {
+    if (!observe.open) return;
+    if (isObservationFullscreen()) exitObservationFullscreen();
+    observe.open = false;
+    setObservationAutoRotate(false);
+    hideObservationTooltip();
+    window.clearTimeout(observe.copyStatusTimer);
+    window.clearTimeout(observe.copyStatusClearTimer);
+    observe.copyStatusTimer = 0;
+    observe.copyStatusClearTimer = 0;
+    els.comboObserveCopyStatus.textContent = '';
+    els.comboObserveCopyStatus.classList.remove('is-visible', 'is-error');
+    observe.dragging = false;
+    observe.pointerMoved = false;
+    observe.pointerId = null;
+    els.comboObserveCanvas.classList.remove('is-dragging');
+    if (observe.frame) {
+      window.cancelAnimationFrame(observe.frame);
+      observe.frame = 0;
+    }
+    els.comboObserveModal.hidden = true;
+    document.body.classList.remove('observe-open');
+    els.comboObserveData.focus();
+  }
+
+  async function requestCloseObservationModal() {
+    if (!observe.open || observe.closeBusy) return;
+    if (observe.percentDraft === state.comboTopPercent) {
+      forceCloseObservationModal();
+      return;
+    }
+    const from = state.comboTopPercent;
+    const to = observe.percentDraft;
+    const confirmed = window.confirm(
+      '保留历史热度前将从 ' + from + '% 改为 ' + to + '%。\n\n'
+      + '确定：应用改动并关闭观察数据\n'
+      + '取消：不保存改动，继续留在观察数据'
+    );
+    if (!confirmed) {
+      observe.percentDraft = from;
+      observe.initialTopPercent = from;
+      syncObservationPercentControl();
+      refreshObservationData(observe.observedAt);
+      showObservationCopyStatus('已取消改动，保留历史热度前仍为 ' + from + '%');
+      return;
+    }
+    observe.closeBusy = true;
+    try {
+      const response = await request({ type: 'setComboTopPercent', percent: to });
+      observe.initialTopPercent = to;
+      observe.percentDraft = to;
+      comboPendingValue = null;
+      applyState(response.state);
+      forceCloseObservationModal();
+    } catch (error) {
+      showObservationCopyStatus(error.message || '保留比例保存失败，请重试', true);
+    } finally {
+      observe.closeBusy = false;
+    }
+  }
+
+  function bindObservationControls() {
+    const canvas = els.comboObserveCanvas;
+    els.comboObserveData.addEventListener('click', openObservationModal);
+    els.comboObserveClose.addEventListener('click', requestCloseObservationModal);
+    els.comboObserveFullscreen.addEventListener('click', toggleObservationFullscreen);
+    els.comboObserveModal.addEventListener('click', (event) => {
+      if (event.target && event.target.closest && event.target.closest('[data-observe-close]')) {
+        requestCloseObservationModal();
+      }
+    });
+    const onObservationFullscreenChange = () => {
+      syncObservationFullscreenUi();
+      if (observe.open) {
+        window.requestAnimationFrame(() => {
+          resizeObservationCanvas();
+          scheduleObservationDraw();
+        });
+      }
+    };
+    document.addEventListener('fullscreenchange', onObservationFullscreenChange);
+    document.addEventListener('webkitfullscreenchange', onObservationFullscreenChange);
+    document.addEventListener('keydown', (event) => {
+      if (!observe.open) return;
+      if (event.key === 'Escape') {
+        if (isObservationFullscreen()) {
+          event.preventDefault();
+          exitObservationFullscreen();
+          return;
+        }
+        // Chrome may consume Escape to leave fullscreen before dispatching
+        // keydown; do not also close the dialog in that same gesture.
+        if (Date.now() - observe.lastFullscreenExitAt < 500) {
+          event.preventDefault();
+          return;
+        }
+        event.preventDefault();
+        requestCloseObservationModal();
+      }
+    });
+    els.comboObservePercent.addEventListener('input', () => {
+      if (!observe.open) return;
+      setObservationPercentDraft(els.comboObservePercent.value);
+    });
+    window.addEventListener('beforeunload', (event) => {
+      if (observe.open && observe.percentDraft !== state.comboTopPercent) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    });
+    els.comboObserveReset.addEventListener('click', resetObservationView);
+    els.comboObserveZoomIn.addEventListener('click', () => {
+      observe.zoom = clampObservationZoom(observe.zoom * 1.18);
+      hideObservationTooltip();
+      scheduleObservationDraw();
+    });
+    els.comboObserveZoomOut.addEventListener('click', () => {
+      observe.zoom = clampObservationZoom(observe.zoom / 1.18);
+      hideObservationTooltip();
+      scheduleObservationDraw();
+    });
+    els.comboObserveLog.addEventListener('change', () => {
+      observe.logScale = els.comboObserveLog.checked;
+      hideObservationTooltip();
+      scheduleObservationDraw();
+    });
+    els.comboObserveSpin.addEventListener('change', () => {
+      setObservationAutoRotate(els.comboObserveSpin.checked);
+    });
+    canvas.addEventListener('pointerdown', (event) => {
+      if (event.pointerType === 'mouse' && event.button !== 0) return;
+      observe.dragging = true;
+      observe.pointerMoved = false;
+      observe.pointerDownX = event.clientX;
+      observe.pointerDownY = event.clientY;
+      observe.pointerId = event.pointerId;
+      observe.lastX = event.clientX;
+      observe.lastY = event.clientY;
+      canvas.classList.add('is-dragging');
+      if (canvas.setPointerCapture) {
+        try { canvas.setPointerCapture(event.pointerId); } catch (error) { /* ignore */ }
+      }
+      hideObservationTooltip();
+      event.preventDefault();
+    });
+    canvas.addEventListener('pointermove', (event) => {
+      const at = applyObservationPointerPosition(event);
+      if (observe.dragging && (observe.pointerId === null || observe.pointerId === event.pointerId)) {
+        if (!observe.pointerMoved) {
+          const movedDistance = Math.hypot(
+            event.clientX - observe.pointerDownX,
+            event.clientY - observe.pointerDownY
+          );
+          if (movedDistance < 4) return;
+          observe.pointerMoved = true;
+        }
+        const dx = event.clientX - observe.lastX;
+        const dy = event.clientY - observe.lastY;
+        observe.lastX = event.clientX;
+        observe.lastY = event.clientY;
+        observe.yaw += dx * 0.0085;
+        observe.pitch = clampObservationPitch(observe.pitch + dy * 0.0065);
+        scheduleObservationDraw();
+        return;
+      }
+      updateObservationHover(at.x, at.y);
+    });
+    const endDrag = (event, cancelled) => {
+      if (!observe.dragging) return;
+      if (observe.pointerId !== null && event.pointerId !== undefined && event.pointerId !== observe.pointerId) return;
+      const wasClick = !observe.pointerMoved && !cancelled;
+      observe.dragging = false;
+      observe.pointerMoved = false;
+      observe.pointerId = null;
+      canvas.classList.remove('is-dragging');
+      if (canvas.releasePointerCapture) {
+        try { canvas.releasePointerCapture(event.pointerId); } catch (error) { /* ignore */ }
+      }
+      if (wasClick) {
+        const at = applyObservationPointerPosition(event);
+        updateObservationHover(at.x, at.y);
+        if (observe.hoverIndex >= 0) copyObservationBvid(observe.hoverIndex);
+      }
+    };
+    canvas.addEventListener('pointerup', (event) => endDrag(event, false));
+    canvas.addEventListener('pointercancel', (event) => endDrag(event, true));
+    canvas.addEventListener('pointerleave', () => {
+      if (observe.dragging) return;
+      if (observe.hoverIndex >= 0) {
+        observe.hoverIndex = -1;
+        els.comboObserveTooltip.hidden = true;
+        scheduleObservationDraw();
+      }
+    });
+    canvas.addEventListener('wheel', (event) => {
+      event.preventDefault();
+      observe.zoom = clampObservationZoom(observe.zoom * Math.exp(-event.deltaY * 0.0012));
+      hideObservationTooltip();
+      scheduleObservationDraw();
+    }, { passive: false });
+    canvas.addEventListener('dblclick', resetObservationView);
+    canvas.addEventListener('keydown', (event) => {
+      const step = event.shiftKey ? 0.16 : 0.08;
+      if (event.key === 'ArrowLeft') observe.yaw -= step;
+      else if (event.key === 'ArrowRight') observe.yaw += step;
+      else if (event.key === 'ArrowUp') observe.pitch = clampObservationPitch(observe.pitch + step);
+      else if (event.key === 'ArrowDown') observe.pitch = clampObservationPitch(observe.pitch - step);
+      else if (event.key === '+' || event.key === '=') observe.zoom = clampObservationZoom(observe.zoom * 1.15);
+      else if (event.key === '-' || event.key === '_') observe.zoom = clampObservationZoom(observe.zoom / 1.15);
+      else if (event.key === 'r' || event.key === 'R') resetObservationView();
+      else return;
+      event.preventDefault();
+      hideObservationTooltip();
+      scheduleObservationDraw();
+    });
+    if (typeof ResizeObserver === 'function') {
+      observe.resizeObserver = new ResizeObserver(() => {
+        if (!observe.open) return;
+        resizeObservationCanvas();
+        scheduleObservationDraw();
+      });
+      observe.resizeObserver.observe(els.comboObserveChart);
+    }
+    window.addEventListener('resize', () => {
+      if (!observe.open) return;
+      resizeObservationCanvas();
+      scheduleObservationDraw();
+    });
   }
 
   function formatDailyBrowseDate(dateKey) {
@@ -1183,6 +2614,7 @@
   els.comboReferenceRefresh.addEventListener('click', () => {
     refreshReferenceBacktest(true);
   });
+  bindObservationControls();
 
   els.retentionDaysInput.addEventListener('input', () => {
     if (!els.retentionError.hidden) setRetentionError('');
@@ -2058,6 +3490,14 @@
       renderedCommentKey = commentKey;
       renderCommentKeywords();
     }
+    if (observe.open) {
+      if (observe.percentDraft === observe.initialTopPercent) {
+        observe.initialTopPercent = state.comboTopPercent;
+        observe.percentDraft = state.comboTopPercent;
+        syncObservationPercentControl();
+      }
+      refreshObservationData(observe.observedAt);
+    }
   }
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
@@ -2070,6 +3510,7 @@
       dailyBrowseSignature = '';
       renderDailyBrowse();
       samplesChanged = true;
+      if (observe.open) refreshObservationData(observe.observedAt);
     }
     if (changes[SF.STORAGE_KEY]) applyState(changes[SF.STORAGE_KEY].newValue);
     if (changes[REFERENCE_BACKTEST_CACHE_KEY]) {

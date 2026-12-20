@@ -224,7 +224,7 @@
             <button type="button" class="data-button data-button--danger" id="comboClear">清空历史数据</button>
             <input type="file" id="comboImportFile" accept=".csv,text/csv" hidden>
           </div>
-          <p class="data-hint">导出包含距发布天数、刷到时播放量、刷到视频时间、BV 号、类型、UP 主名称和北京时间导出时间；类型列记录卡片上的类型屏蔽标签（多个用 | 分隔），没有其他类型标签的视频记为「视频」；历史样本缺少刷到时间时统一记为导出时的时间，缺少 BV 号、类型或 UP 主名称时留空。导入会按 BV 号和刷到时间自动去重，再追加到现有历史样本；没有 BV 号的样本按整条内容去重，并按刷到时间归档；清空历史数据会删除全部样本并使组合屏蔽回到样本不足状态。</p>
+          <p class="data-hint">导出包含距发布天数、刷到时播放量、刷到视频时间、BV 号、类型、UP 主名称、视频标题和北京时间导出时间；类型列记录卡片上的类型屏蔽标签（多个用 | 分隔），没有其他类型标签的视频记为「视频」；历史样本缺少刷到时间时统一记为导出时的时间，缺少 BV 号、类型、UP 主名称或视频标题时留空（升级前已有的历史样本标题为空，新记录才会写入标题）。导入会按 BV 号和刷到时间自动去重，再追加到现有历史样本；没有 BV 号的样本按整条内容去重，并按刷到时间归档；清空历史数据会删除全部样本并使组合屏蔽回到样本不足状态。</p>
           <div class="retention-row">
             <label class="field-label" for="retentionDaysInput">数据保留</label>
             <div class="retention-input-wrap">
@@ -281,6 +281,7 @@
             </div>
             <div class="reference-head-aside">
               <span class="reference-note" id="comboReferenceNote">达到启用门槛后显示</span>
+              <button type="button" class="reference-refresh reference-observe" id="comboObserveData">观察数据</button>
               <button type="button" class="reference-refresh" id="comboReferenceRefresh" disabled>刷新%</button>
             </div>
           </div>
@@ -440,6 +441,59 @@
     </main>
 
     <footer class="page-footer">设置、类型记录与屏蔽计数只保存在当前浏览器 <span aria-hidden="true">·</span> 不会上传任何数据</footer>
+  </div>
+
+  <div class="observe-modal" id="comboObserveModal" hidden>
+    <div class="observe-backdrop" data-observe-close></div>
+    <section class="observe-dialog" role="dialog" aria-modal="true" aria-labelledby="comboObserveTitle">
+      <header class="observe-header">
+        <div>
+          <span class="preview-label">观察数据</span>
+          <div class="observe-title-row">
+            <h2 id="comboObserveTitle">历史样本 3D 散点</h2>
+            <button type="button" class="observe-fullscreen" id="comboObserveFullscreen" aria-label="全屏显示" title="全屏显示">
+              <svg class="observe-fullscreen-enter" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M8 3H5a2 2 0 0 0-2 2v3M16 3h3a2 2 0 0 1 2 2v3M21 16v3a2 2 0 0 1-2 2h-3M3 16v3a2 2 0 0 0 2 2h3"/>
+              </svg>
+              <svg class="observe-fullscreen-exit" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" hidden>
+                <path d="M8 3v3a2 2 0 0 1-2 2H3M16 3v3a2 2 0 0 0 2 2h3M21 16h-3a2 2 0 0 0-2 2v3M3 16h3a2 2 0 0 1 2 2v3"/>
+              </svg>
+            </button>
+          </div>
+          <p class="observe-subtitle">拖动旋转 · 滚轮缩放 · 悬停查看 · 单击点复制 BV 号</p>
+        </div>
+        <button type="button" class="observe-close" id="comboObserveClose" aria-label="关闭观察数据">×</button>
+      </header>
+      <div class="observe-chart" id="comboObserveChart">
+        <canvas id="comboObserveCanvas" tabindex="0" aria-label="历史样本三维散点图"></canvas>
+        <div class="observe-empty" id="comboObserveEmpty" hidden>暂无历史样本。浏览 B 站或导入 CSV 后，再点「观察数据」。</div>
+        <div class="observe-tooltip" id="comboObserveTooltip" role="tooltip" hidden></div>
+      </div>
+      <div class="observe-bottom" id="comboObserveBottom">
+        <div class="observe-summary" id="comboObserveSummary" aria-live="polite"></div>
+        <div class="observe-threshold-control" id="comboObserveThresholdControl">
+          <div class="observe-threshold-head">
+            <label for="comboObservePercent">分割函数 · 保留历史热度前</label>
+            <output for="comboObservePercent" id="comboObservePercentValue">70%</output>
+          </div>
+          <input class="combo-range observe-threshold-range" type="range" id="comboObservePercent" min="1" max="100" step="1" value="70" aria-label="保留历史热度前百分比（移动 z 阈值分割面）">
+          <p class="observe-threshold-hint">拖动可上下移动 z = 阈值的分割面，和外部「组合屏蔽」的「保留历史热度前%」同步；关闭观察数据时确认改动。</p>
+        </div>
+        <div class="observe-legend" id="comboObserveLegend"></div>
+        <div class="observe-controls">
+          <div class="observe-button-row">
+            <button type="button" class="observe-control-button" id="comboObserveZoomOut" aria-label="缩小">−</button>
+            <button type="button" class="observe-control-button" id="comboObserveZoomIn" aria-label="放大">＋</button>
+            <button type="button" class="observe-control-button" id="comboObserveReset">重置视角</button>
+          </div>
+          <label class="observe-check"><input type="checkbox" id="comboObserveLog" checked> 对数坐标</label>
+          <label class="observe-check"><input type="checkbox" id="comboObserveSpin"> 自动旋转</label>
+          <span class="observe-controls-hint">拖动画布旋转 · 滚轮缩放 · 悬停查看 · 单击点复制 BV 号</span>
+        </div>
+        <p class="observe-copy-status" id="comboObserveCopyStatus" role="status" aria-live="polite"></p>
+        <p class="observe-note" id="comboObserveNote">图中包含本地保存的全部有效样本，每个 CSV 点都会绘制。颜色只按当前组合屏蔽阈值判断，不代表类型屏蔽或播放量过滤的结果。拖动旋转，滚轮或 ± 缩放；鼠标移到点上可查看距发布天数、刷到时播放量、视频标题（有记录时显示）、导出时间、刷到视频时间、BV 号、类型和 UP 主名称；单击坐标点可复制它的 BV 号。</p>
+      </div>
+    </section>
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>

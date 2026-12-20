@@ -84,14 +84,19 @@ test('reference minimum views can be solved for default and custom formulas', ()
 
 test('video samples store raw age and views, and old history follows retention', () => {
   const now = localTime(2026, 12, 15, 12, 0);
-  assert.deepEqual(SF.createVideoSample(1000, now - 2 * HOUR, now), [2, 1000, now, '', '', '']);
+  assert.deepEqual(SF.createVideoSample(1000, now - 2 * HOUR, now), [2, 1000, now, '', '', '', '']);
   assert.deepEqual(
     SF.createVideoSample(1000, now - 2 * HOUR, now, {
       bvid: 'https://www.bilibili.com/video/BV1xx411c7mD/?spm=test',
       type: '视频|游戏|唱见',
-      author: ' 测试UP '
+      author: ' 测试UP ',
+      title: '  测试 视频标题  '
     }),
-    [2, 1000, now, 'BV1xx411c7mD', '游戏|唱见', '测试UP']
+    [2, 1000, now, 'BV1xx411c7mD', '游戏|唱见', '测试UP', '测试 视频标题']
+  );
+  assert.equal(
+    SF.createVideoSample(1000, now - 2 * HOUR, now, { title: '题'.repeat(300) })[6].length,
+    200
   );
   assert.equal(SF.createVideoSample(null, now - 2 * HOUR, now), null);
   assert.equal(SF.createVideoSample(1000, null, now), null);
@@ -116,17 +121,17 @@ test('video samples store raw age and views, and old history follows retention',
   const store = SF.normalizeSampleStore(rawStore, now, 90);
   assert.deepEqual(Object.keys(store.daily), [yesterdayKey, todayKey]);
   assert.deepEqual(store.daily[yesterdayKey], [
-    [2, 1000, now, '', '', ''],
-    [3, 2000, now, '', '', '']
+    [2, 1000, now, '', '', '', ''],
+    [3, 2000, now, '', '', '', '']
   ]);
-  assert.deepEqual(store.daily[todayKey], [[0, 500, now, '', '', '']]);
+  assert.deepEqual(store.daily[todayKey], [[0, 500, now, '', '', '', '']]);
 
   const accepted = SF.addVideoSamples(store, [[4, 3000], [-1, 1], [2, 4000]], now, now);
   assert.equal(accepted, 2);
   assert.deepEqual(store.daily[todayKey], [
-    [0, 500, now, '', '', ''],
-    [4, 3000, now, '', '', ''],
-    [2, 4000, now, '', '', '']
+    [0, 500, now, '', '', '', ''],
+    [4, 3000, now, '', '', '', ''],
+    [2, 4000, now, '', '', '', '']
   ]);
 });
 
@@ -138,15 +143,16 @@ test('video samples are deduplicated by BV id and seen time', () => {
   const store = { daily: {} };
 
   let result = SF.addVideoSamplesWithResult(store, [
-    [24, 1000, seenAt, 'BV1xx411c7mD', '视频', 'UP'],
-    [24, 1000, seenAt, 'BV1xx411c7mD', '视频', 'UP'],
-    [26, 2000, seenAt, 'BV1xx411c7mD', '视频', 'UP']
+    [24, 1000, seenAt, 'BV1xx411c7mD', '视频', 'UP', '标题一'],
+    [24, 1000, seenAt, 'BV1xx411c7mD', '视频', 'UP', '标题二'],
+    [26, 2000, seenAt, 'BV1xx411c7mD', '视频', 'UP', '标题三']
   ], seenAt, now, 360);
   assert.deepEqual(result, { accepted: 1, duplicates: 2, invalid: 0 });
+  assert.equal(store.daily[todayKey][0][6], '标题一');
 
   result = SF.addVideoSamplesWithResult(
     store,
-    [[24, 1000, seenAt, 'BV1xx411c7mD', '视频', 'UP']],
+    [[24, 1000, seenAt, 'BV1xx411c7mD', '视频', 'UP', '']],
     seenAt,
     now,
     360
@@ -155,7 +161,7 @@ test('video samples are deduplicated by BV id and seen time', () => {
 
   result = SF.addVideoSamplesWithResult(
     store,
-    [[24, 1000, otherSeenAt, 'BV1xx411c7mD', '视频', 'UP']],
+    [[24, 1000, otherSeenAt, 'BV1xx411c7mD', '视频', 'UP', '']],
     otherSeenAt,
     now,
     360
@@ -164,9 +170,9 @@ test('video samples are deduplicated by BV id and seen time', () => {
   assert.equal(store.daily[todayKey].length, 2);
 
   result = SF.addVideoSamplesWithResult(store, [
-    [1, 300, seenAt, '', '广告', '广告UP'],
-    [1, 300, seenAt, '', '广告', '广告UP'],
-    [2, 400, seenAt, '', '广告', '广告UP']
+    [1, 300, seenAt, '', '广告', '广告UP', ''],
+    [1, 300, seenAt, '', '广告', '广告UP', ''],
+    [2, 400, seenAt, '', '广告', '广告UP', '']
   ], seenAt, now, 360);
   assert.deepEqual(result, { accepted: 2, duplicates: 1, invalid: 0 });
 
@@ -602,7 +608,7 @@ test('formatPercent keeps useful precision around the extremes', () => {
   assert.equal(SF.formatPercent(100), '100%');
 });
 
-test('history CSV exports legacy samples with a uniform scrape time and blank BV/type/UP', () => {
+test('history CSV exports legacy samples with a uniform scrape time and blank BV/type/UP/title', () => {
   const now = localTime(2026, 12, 15, 12, 0);
   const exportedAt = Date.UTC(2026, 11, 15, 5, 0, 0);
   const store = {
@@ -615,15 +621,16 @@ test('history CSV exports legacy samples with a uniform scrape time and blank BV
   assert.equal(exported.count, 3);
   assert.equal(exported.exportTime, '2026-12-15 13:00:00');
   const lines = exported.csv.split('\r\n');
-  assert.equal(lines[0], '距发布天数,刷到时播放量,导出时间(北京时间),刷到视频时间,BV号,类型,UP主名称');
+  assert.equal(lines[0], '距发布天数,刷到时播放量,导出时间(北京时间),刷到视频时间,BV号,类型,UP主名称,视频标题');
   assert.equal(lines.length, 4);
   const cells = lines[1].split(',');
-  assert.equal(cells.length, 7);
+  assert.equal(cells.length, 8);
   assert.equal(cells[2], '2026-12-15 13:00:00');
   assert.equal(cells[3], '2026-12-15 12:00:00');
   assert.equal(cells[4], '');
   assert.equal(cells[5], '');
   assert.equal(cells[6], '');
+  assert.equal(cells[7], '');
   assert.deepEqual(cells.slice(0, 2).map(Number), [0.020833, 300]);
 
   const parsed = SF.parseHistoryCsv('\uFEFF' + exported.csv);
@@ -632,13 +639,13 @@ test('history CSV exports legacy samples with a uniform scrape time and blank BV
   assert.equal(parsed.groups.length, 1);
   assert.equal(parsed.groups[0].seenAt, now);
   assert.deepEqual(parsed.groups[0].samples, [
-    [0.5, 300, now, '', '', ''],
-    [24, 1000, now, '', '', ''],
-    [48, 2000, now, '', '', '']
+    [0.5, 300, now, '', '', '', ''],
+    [24, 1000, now, '', '', '', ''],
+    [48, 2000, now, '', '', '', '']
   ]);
 });
 
-test('history CSV preserves per-sample scrape time, BV id, type and uploader', () => {
+test('history CSV preserves per-sample scrape time, BV id, type, uploader and title', () => {
   const now = localTime(2026, 12, 15, 12, 0);
   const exportedAt = Date.UTC(2026, 11, 15, 5, 0, 0);
   const videoSeenAt = now - 2 * HOUR;
@@ -646,26 +653,32 @@ test('history CSV preserves per-sample scrape time, BV id, type and uploader', (
   const store = {
     daily: {
       [SF.localDateKey(now)]: [
-        [24, 1000, videoSeenAt, 'BV1xx411c7mD', '视频|游戏|唱见', '测试UP'],
-        [0.5, 300, adSeenAt, '', '广告,测试', '广告UP']
+        [24, 1000, videoSeenAt, 'BV1xx411c7mD', '视频|游戏|唱见', '测试UP', '测试视频, 标题 "一问"'],
+        [0.5, 300, adSeenAt, '', '广告,测试', '广告UP', '广告标题']
       ]
     }
   };
   const exported = SF.formatHistoryCsv(store, exportedAt, now);
   assert.equal(exported.count, 2);
   assert.ok(exported.csv.includes('"广告,测试"'));
+  assert.ok(exported.csv.includes('"测试视频, 标题 ""一问"""'));
   const parsed = SF.parseHistoryCsv(exported.csv, now);
   assert.equal(parsed.total, 2);
   assert.equal(parsed.skipped, 0);
   assert.equal(parsed.groups.length, 2);
   assert.deepEqual(parsed.groups[0], {
     seenAt: videoSeenAt,
-    samples: [[24, 1000, videoSeenAt, 'BV1xx411c7mD', '游戏|唱见', '测试UP']]
+    samples: [[24, 1000, videoSeenAt, 'BV1xx411c7mD', '游戏|唱见', '测试UP', '测试视频, 标题 "一问"']]
   });
   assert.deepEqual(parsed.groups[1], {
     seenAt: adSeenAt,
-    samples: [[0.5, 300, adSeenAt, '', '广告,测试', '广告UP']]
+    samples: [[0.5, 300, adSeenAt, '', '广告,测试', '广告UP', '广告标题']]
   });
+  const oldHeader = '距发布天数,刷到时播放量,导出时间(北京时间),刷到视频时间,BV号,类型,UP主名称\r\n'
+    + '1,1000,2026-12-15 13:00:00,2026-12-15 12:00:00,BV1xx411c7mD,视频,旧UP';
+  const oldParsed = SF.parseHistoryCsv(oldHeader, now);
+  assert.equal(oldParsed.total, 1);
+  assert.equal(oldParsed.groups[0].samples[0][6], '');
   assert.equal(SF.parseBvid('//www.bilibili.com/video/BV1xx411c7mD/?p=1'), 'BV1xx411c7mD');
   assert.equal(SF.parseBvid('not-a-bvid'), '');
   assert.equal(SF.parseBvid('https://www.bilibili.com/video/BV1xx411c7mD/?x=BVzzzzzzzzzz'), 'BV1xx411c7mD');
@@ -715,7 +728,7 @@ test('history CSV import skips invalid rows and accepts headerless files', () =>
   assert.equal(headerless.skipped, 2);
   assert.deepEqual(
     headerless.groups[0].samples,
-    [[24, 1000, Date.UTC(2026, 11, 15, 5, 0, 0), '', '', '']]
+    [[24, 1000, Date.UTC(2026, 11, 15, 5, 0, 0), '', '', '', '']]
   );
 
   assert.equal(SF.parseBeijingTime('2026-12-15 13:00:00'), Date.UTC(2026, 11, 15, 5, 0, 0));

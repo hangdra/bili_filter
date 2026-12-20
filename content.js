@@ -539,6 +539,42 @@
     return text;
   }
 
+  function extractCardTitle(card) {
+    if (!card) return '';
+    const titleSelectors = [
+      '.bili-video-card__info--tit',
+      '.bili-cover-card__title',
+      '.video-card__info--tit',
+      '.video-name',
+      '.info .title',
+      '.bili-dyn-card-video__title',
+      '.bili-dyn-card-ugc__detail__title',
+      '.bili-dyn-card-ugc__title',
+      '.fav-video-card .title',
+      '.small-item .title',
+      '.rank-item .title'
+    ];
+    for (const selector of titleSelectors) {
+      for (const element of card.querySelectorAll(selector)) {
+        const attributeTitle = cleanText(element.getAttribute('title') || '');
+        if (attributeTitle) return attributeTitle;
+        const text = cleanText(element.textContent);
+        if (text) return text;
+      }
+    }
+    // Video links often carry the full, untruncated title in a title attribute.
+    for (const link of card.querySelectorAll('a[href*="/video/"][title]')) {
+      const text = cleanText(link.getAttribute('title'));
+      if (text) return text;
+    }
+    const image = card.querySelector('img[alt]');
+    if (image) {
+      const alt = cleanText(image.getAttribute('alt'));
+      if (alt) return alt;
+    }
+    return '';
+  }
+
   function extractCardBvid(card) {
     if (!card) return '';
     const titleSelectors = [
@@ -586,6 +622,7 @@
     if (!info) return null;
     info.bvid = extractCardBvid(card);
     info.author = extractCardAuthor(card);
+    info.title = extractCardTitle(card);
     info.live = Boolean(info.live);
     return info;
   }
@@ -1079,7 +1116,8 @@
         const sample = SF.createVideoSample(info.views, info.publishedAt, now, {
           bvid: info.bvid,
           type: SF.formatSampleType(info.isVideo, info.types),
-          author: info.author
+          author: info.author,
+          title: info.title
         });
         if (sample) {
           reportedSampleCards.add(card);

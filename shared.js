@@ -33,6 +33,7 @@
   const MAX_SAMPLE_AGE_HOURS = 24 * 365 * 100;
   const MAX_SAMPLE_TYPE_LENGTH = 200;
   const MAX_SAMPLE_AUTHOR_LENGTH = 100;
+  const MAX_SAMPLE_TITLE_LENGTH = 200;
   const SAMPLE_TYPE_SEPARATOR = '|';
   const MAX_VIEWS = 1000000000;
   const MAX_TAG_LENGTH = 30;
@@ -959,6 +960,22 @@
       : text;
   }
 
+  /**
+   * Video titles are longer than type labels, so they must not go through
+   * cleanTag() (which rejects anything beyond MAX_TAG_LENGTH). Older samples
+   * have no title element and normalize to an empty string.
+   */
+  function normalizeSampleTitle(value) {
+    if (value === null || value === undefined) return '';
+    const text = String(value)
+      .replace(ZERO_WIDTH_RE, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+    return text.length > MAX_SAMPLE_TITLE_LENGTH
+      ? text.slice(0, MAX_SAMPLE_TITLE_LENGTH).trim()
+      : text;
+  }
+
   function normalizeSampleType(value) {
     if (Array.isArray(value)) return formatSampleType(false, value);
     const text = cleanTag(value);
@@ -985,9 +1002,9 @@
   /**
    * Capture the raw values the history model needs: age in hours at the moment
    * the card was seen and its displayed view count, plus the scrape time, BV id
-   * and type when available. Keeping the raw values (instead of only a score)
-   * lets a future formula version re-fit the whole history without losing
-   * observations.
+   * type, uploader and title when available. Keeping the raw values (instead
+   * of only a score) lets a future formula version re-fit the whole history
+   * without losing observations.
    */
   function createVideoSample(views, publishedAt, now, meta) {
     if (views === null || views === undefined || views === '') return null;
@@ -1005,7 +1022,8 @@
       Math.floor(nowMs),
       info.bvid,
       info.type,
-      info.author
+      info.author,
+      info.title
     ], nowMs);
   }
 
@@ -1065,7 +1083,8 @@
       seenAt,
       parseBvid(raw[3]),
       normalizeSampleType(raw[4]),
-      normalizeSampleAuthor(raw[5])
+      normalizeSampleAuthor(raw[5]),
+      normalizeSampleTitle(raw[6])
     ];
   }
 
@@ -1360,10 +1379,10 @@
   }
 
   /**
-   * Export the raw observations plus the per-sample scrape time, BV id, type
-   * and uploader, along with one Beijing export timestamp per row. Titles and
+   * Export the raw observations plus the per-sample scrape time, BV id, type,
+   * uploader and video title, along with one Beijing export timestamp per row.
    * URLs are never included. Legacy samples without a scrape time use `now`
-   * uniformly; missing BV/type/uploader values stay empty.
+   * uniformly; missing BV/type/uploader/title values stay empty.
    */
   function formatHistoryCsv(store, exportedAt, now, retentionDays) {
     const exportNumber = Number(exportedAt);
@@ -1376,7 +1395,7 @@
       retentionDays
     );
     const exportTime = formatBeijingTime(exportMs);
-    const lines = ['距发布天数,刷到时播放量,导出时间(北京时间),刷到视频时间,BV号,类型,UP主名称'];
+    const lines = ['距发布天数,刷到时播放量,导出时间(北京时间),刷到视频时间,BV号,类型,UP主名称,视频标题'];
     let count = 0;
     for (const key of Object.keys(normalized.daily).sort()) {
       for (const sample of normalized.daily[key]) {
@@ -1387,7 +1406,8 @@
           formatBeijingTime(sample[2]),
           sample[3],
           sample[4],
-          sample[5]
+          sample[5],
+          sample[6]
         ].map(formatCsvField).join(','));
         count += 1;
       }
@@ -1412,6 +1432,7 @@
     let bvidIndex = -1;
     let typeIndex = -1;
     let authorIndex = -1;
+    let titleIndex = -1;
     if (hasHeader) {
       const findIndex = (patterns, fallback) => {
         const found = first.findIndex((cell) => patterns.some((pattern) => pattern.test(String(cell))));
@@ -1424,6 +1445,7 @@
       bvidIndex = findIndex([/BV/i, /bvid/i], -1);
       typeIndex = findIndex([/类型/, /\btype\b/i], -1);
       authorIndex = findIndex([/UP主/i, /up主/i, /作者/, /author/i, /uploader/i], -1);
+      titleIndex = findIndex([/视频标题/, /标题/, /\btitle\b/i], -1);
     }
 
     const groups = new Map();
@@ -1456,8 +1478,11 @@
       const authorText = authorIndex >= 0
         ? String(row[authorIndex] === undefined ? '' : row[authorIndex]).trim()
         : '';
+      const titleText = titleIndex >= 0
+        ? String(row[titleIndex] === undefined ? '' : row[titleIndex]).trim()
+        : '';
       const sample = normalizeVideoSample(
-        [ageDays * 24, views, seenAt, bvidText, typeText, authorText],
+        [ageDays * 24, views, seenAt, bvidText, typeText, authorText, titleText],
         fallbackNow
       );
       if (
