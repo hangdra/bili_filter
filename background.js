@@ -206,10 +206,14 @@ function isBilibiliTab(sender) {
 
 function isExtensionPage(sender) {
   try {
-    return Boolean(sender)
-      && sender.id === chrome.runtime.id
-      && typeof sender.url === 'string'
-      && sender.url.startsWith('chrome-extension://' + chrome.runtime.id + '/');
+    if (!sender || sender.id !== chrome.runtime.id || typeof sender.url !== 'string') {
+      return false;
+    }
+    // Chrome serves extension pages from chrome-extension:// and Safari serves
+    // them from safari-web-extension://. Ask the runtime for this extension's
+    // own base URL instead of hardcoding either protocol.
+    const extensionRoot = chrome.runtime.getURL('').replace(/\/+$/, '') + '/';
+    return sender.url.startsWith(extensionRoot);
   } catch (error) {
     return false;
   }

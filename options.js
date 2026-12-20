@@ -993,6 +993,16 @@
     saveComboFormula();
   });
 
+  function isAppleMobileDevice() {
+    return /iPad|iPhone|iPod/.test(navigator.userAgent)
+      || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  }
+
+  function describeExportError(error) {
+    if (!error) return '未知错误';
+    return error.message || error.name || String(error);
+  }
+
   async function exportHistoryData() {
     try {
       // Persist legacy samples' scrape time before formatting, so history that
@@ -1012,18 +1022,38 @@
         showToast('暂无可导出的历史样本', 'info');
         return;
       }
+      const filename = 'bili-filter-history-' + exported.exportTime.replace(/[^0-9]/g, '') + '.csv';
+      // iPad/iPhone: use the system share sheet so the CSV can be saved to
+      // "Files". Desktop browsers keep the original download link below.
+      if (isAppleMobileDevice()
+        && typeof navigator.share === 'function'
+        && typeof navigator.canShare === 'function') {
+        try {
+          const file = new File(['\ufeff' + exported.csv], filename, { type: 'text/csv' });
+          if (navigator.canShare({ files: [file] })) {
+            await navigator.share({ files: [file], title: filename });
+            showToast('已导出 ' + SF.formatNumber(exported.count) + ' 条样本');
+            return;
+          }
+        } catch (error) {
+          // Cancelling the share sheet is not an export failure.
+          if (error && error.name === 'AbortError') return;
+          throw error;
+        }
+      }
       const blob = new Blob(['\ufeff' + exported.csv], { type: 'text/csv;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
-      link.download = 'bili-filter-history-' + exported.exportTime.replace(/[^0-9]/g, '') + '.csv';
+      link.download = filename;
       document.body.append(link);
       link.click();
       link.remove();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
       showToast('已导出 ' + SF.formatNumber(exported.count) + ' 条样本');
     } catch (error) {
-      showToast('导出失败，请重试', 'error');
+      console.error('导出历史样本失败', error);
+      showToast('导出失败：' + describeExportError(error), 'error');
     }
   }
 
