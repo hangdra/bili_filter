@@ -240,13 +240,13 @@
         <div class="daily-browse" id="comboDailyBrowse">
           <div class="daily-browse-head">
             <div>
-              <span class="preview-label">最近 5 天每天浏览的视频</span>
+              <span class="preview-label">最近有数据的 5 天</span>
               <strong>只显示有数据的日期</strong>
             </div>
             <span class="daily-browse-total" id="comboDailyBrowseTotal"></span>
           </div>
-          <div class="daily-browse-list" id="comboDailyBrowseList" aria-label="最近 5 天每天浏览的视频数量"></div>
-          <p class="daily-browse-empty" id="comboDailyBrowseEmpty" hidden>最近 5 天暂无浏览视频记录，浏览 B 站后会自动出现。</p>
+          <div class="daily-browse-list" id="comboDailyBrowseList" aria-label="最近有数据的 5 天每天浏览的视频数量"></div>
+          <p class="daily-browse-empty" id="comboDailyBrowseEmpty" hidden>暂无浏览视频记录，浏览 B 站后会自动出现。</p>
           <p class="daily-browse-hint">按历史样本的本地自然日统计，每个视频卡片记 1 次；同一天内同一视频再次出现会再次计数。</p>
         </div>
 
@@ -279,9 +279,13 @@
               <span class="preview-label">参考播放量</span>
               <strong>发布到这些天数时，至少需要达到的播放量</strong>
             </div>
-            <span class="reference-note" id="comboReferenceNote">达到启用门槛后显示</span>
+            <div class="reference-head-aside">
+              <span class="reference-note" id="comboReferenceNote">达到启用门槛后显示</span>
+              <button type="button" class="reference-refresh" id="comboReferenceRefresh" disabled>刷新%</button>
+            </div>
           </div>
           <div class="reference-grid" id="comboReferenceGrid"></div>
+          <p class="reference-backtest-note" id="comboReferenceBacktestNote" hidden></p>
         </div>
 
         <div class="panel-footnote">

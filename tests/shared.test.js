@@ -275,6 +275,63 @@ test('reference view counts invert the heat formula at ten age marks', () => {
   assert.equal(SF.computeMinViewsForAge(null, 0), null);
 });
 
+test('reference backtest judges every sample at its actual published age and buckets by age marks', () => {
+  const now = localTime(2026, 12, 15, 12, 0);
+  const key = SF.localDateKey(now);
+  const threshold = 100;
+  const formula = SF.DEFAULT_COMBO_FORMULA;
+  const sampleAt = (ageDays, delta) => [
+    ageDays * 24,
+    SF.findMinViewsForAge(formula, threshold, ageDays) + delta
+  ];
+  const store = {
+    daily: {
+      [key]: [
+        sampleAt(0.5, 0),
+        sampleAt(1, -1),
+        [24, 0],
+        sampleAt(6.5, 5),
+        sampleAt(7, 0),
+        sampleAt(13.9, -1),
+        sampleAt(14, 0),
+        sampleAt(29.9, -1),
+        sampleAt(30, 0),
+        sampleAt(100, -1),
+        ['bad', 10]
+      ],
+      [SF.localDateKey(now - 40 * DAY)]: [[12, 1000000000]]
+    }
+  };
+  const result = SF.computeComboReferenceBacktest(store, now, 30, formula, threshold);
+  assert.equal(result.total, 10);
+  assert.equal(result.passed, 5);
+  assert.equal(result.percent, 50);
+  assert.deepEqual(result.buckets.map((bucket) => [bucket.days, bucket.total, bucket.passed]), [
+    [0, 1, 1],
+    [1, 2, 0],
+    [2, 0, 0],
+    [3, 0, 0],
+    [4, 0, 0],
+    [5, 0, 0],
+    [6, 1, 1],
+    [7, 2, 1],
+    [14, 2, 1],
+    [30, 2, 1]
+  ]);
+  assert.equal(result.buckets[0].percent, 100);
+  assert.equal(result.buckets[1].percent, 0);
+  assert.equal(result.buckets[2].percent, null);
+  assert.equal(result.buckets[7].percent, 50);
+  assert.equal(result.buckets[0].sharePercent, 20);
+  assert.equal(result.buckets[1].sharePercent, 0);
+  assert.equal(result.buckets[2].sharePercent, null);
+  assert.equal(result.buckets[7].sharePercent, 20);
+  assert.equal(result.buckets.reduce((sum, bucket) => sum + (bucket.sharePercent || 0), 0), 100);
+  assert.equal(result.buckets.reduce((sum, bucket) => sum + bucket.total, 0), result.total);
+  assert.equal(SF.computeComboReferenceBacktest(store, now, 30, formula, 0).passed, result.total);
+  assert.equal(SF.computeComboReferenceBacktest(store, now, 30, formula, null).total, 0);
+});
+
 test('normalizeState migrates old state and forbids blocking the built-in video type', () => {
   const state = SF.normalizeState({
     enabled: false,
@@ -667,27 +724,42 @@ test('history CSV import skips invalid rows and accepts headerless files', () =>
   assert.equal(SF.localDateKey(now), '2026-12-15');
 });
 
-test('recent daily browse counts list only the last five days with data, newest first', () => {
+test('recent daily browse counts list the five most recent dates with data, newest first', () => {
   const now = localTime(2026, 12, 15, 12, 0);
   const todayKey = SF.localDateKey(now);
   const store = {
     daily: {
+      [SF.localDateKey(now - 30 * DAY)]: [[1, 1000]],
+      [SF.localDateKey(now - 20 * DAY)]: [['bad', 10]],
+      [SF.localDateKey(now - 12 * DAY)]: [[1, 1000]],
       [SF.localDateKey(now - 5 * DAY)]: [[1, 1000]],
       [SF.localDateKey(now - 4 * DAY)]: [[1, 1000], [2, 2000]],
       [SF.localDateKey(now - 2 * DAY)]: [[1, 1000]],
-      [todayKey]: [[1, 1000], [2, 2000], [3, 3000], ['bad', 10]]
+      [todayKey]: [[1, 1000], [2, 2000], [3, 3000], ['bad', 10]],
+      [SF.localDateKey(now + DAY)]: [[1, 1000]]
     }
   };
   assert.equal(SF.DAILY_BROWSE_DAYS, 5);
   assert.deepEqual(SF.getRecentDailyBrowseCounts(store, now), [
     { dateKey: todayKey, count: 3 },
     { dateKey: SF.localDateKey(now - 2 * DAY), count: 1 },
-    { dateKey: SF.localDateKey(now - 4 * DAY), count: 2 }
+    { dateKey: SF.localDateKey(now - 4 * DAY), count: 2 },
+    { dateKey: SF.localDateKey(now - 5 * DAY), count: 1 },
+    { dateKey: SF.localDateKey(now - 12 * DAY), count: 1 }
   ]);
   assert.deepEqual(SF.getRecentDailyBrowseCounts(null, now), []);
   assert.deepEqual(SF.getRecentDailyBrowseCounts({}, now), []);
   assert.deepEqual(SF.getRecentDailyBrowseCounts(store, now, 3), [
     { dateKey: todayKey, count: 3 },
-    { dateKey: SF.localDateKey(now - 2 * DAY), count: 1 }
+    { dateKey: SF.localDateKey(now - 2 * DAY), count: 1 },
+    { dateKey: SF.localDateKey(now - 4 * DAY), count: 2 }
+  ]);
+  assert.deepEqual(SF.getRecentDailyBrowseCounts(store, now, 6), [
+    { dateKey: todayKey, count: 3 },
+    { dateKey: SF.localDateKey(now - 2 * DAY), count: 1 },
+    { dateKey: SF.localDateKey(now - 4 * DAY), count: 2 },
+    { dateKey: SF.localDateKey(now - 5 * DAY), count: 1 },
+    { dateKey: SF.localDateKey(now - 12 * DAY), count: 1 },
+    { dateKey: SF.localDateKey(now - 30 * DAY), count: 1 }
   ]);
 });

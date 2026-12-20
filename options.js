@@ -4,6 +4,8 @@
 
   const SF = globalThis.BiliFilter;
   const byId = (id) => document.getElementById(id);
+  const REFERENCE_BACKTEST_CACHE_KEY = 'biliFilterReferenceBacktestCache';
+  const REFERENCE_BACKTEST_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
   const els = {
     masterStatus: byId('masterStatus'),
@@ -46,6 +48,8 @@
     comboSampleHint: byId('comboSampleHint'),
     comboReferenceNote: byId('comboReferenceNote'),
     comboReferenceGrid: byId('comboReferenceGrid'),
+    comboReferenceBacktestNote: byId('comboReferenceBacktestNote'),
+    comboReferenceRefresh: byId('comboReferenceRefresh'),
     comboWindowMaxLabel: byId('comboWindowMaxLabel'),
     comboMinSamplesInput: byId('comboMinSamplesInput'),
     comboMinSamplesError: byId('comboMinSamplesError'),
@@ -126,6 +130,8 @@
   let renderedTagKey = '';
   let renderedCommentKey = '';
   let referenceSignature = '';
+  let referenceBacktestCache = null;
+  let referenceBacktestTimer = 0;
   let dailyBrowseStore = null;
   let dailyBrowseStoreLoaded = false;
   let dailyBrowseSignature = '';
@@ -403,6 +409,120 @@
       + '；低于阈值的卡片会被组合屏蔽隐藏，其他规则仍独立判断。';
   }
 
+  function getReferenceBacktestRuleKey() {
+    return JSON.stringify([
+      state.comboEnabled,
+      state.comboTopPercent,
+      state.comboWindowDays,
+      state.comboMinSamples,
+      state.comboFormula,
+      state.retentionDays
+    ]);
+  }
+
+  function formatReferenceBacktestTime(timestamp) {
+    const date = new Date(Number(timestamp));
+    if (Number.isNaN(date.getTime())) return '';
+    const pad = (value) => String(value).padStart(2, '0');
+    return (date.getMonth() + 1) + '-' + pad(date.getDate())
+      + ' ' + pad(date.getHours()) + ':' + pad(date.getMinutes());
+  }
+
+  function readReferenceBacktestCache(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    if (typeof raw.ruleKey !== 'string') return null;
+    const refreshedAt = Number(raw.refreshedAt);
+    if (!Number.isFinite(refreshedAt) || refreshedAt <= 0) return null;
+    const result = raw.result;
+    if (!result || typeof result !== 'object' || Array.isArray(result)) return null;
+    if (!Array.isArray(result.buckets)
+      || result.buckets.length !== SF.COMBO_REFERENCE_DAY_MARKS.length) return null;
+    if (!Number.isFinite(Number(result.total)) || !Number.isFinite(Number(result.passed))) return null;
+    return { ruleKey: raw.ruleKey, refreshedAt, result };
+  }
+
+  function writeReferenceBacktestCache(cache) {
+    if (cache) {
+      chrome.storage.local.set({ [REFERENCE_BACKTEST_CACHE_KEY]: cache }).catch(() => {});
+    } else {
+      chrome.storage.local.remove(REFERENCE_BACKTEST_CACHE_KEY).catch(() => {});
+    }
+  }
+
+  function buildReferenceBacktestResult() {
+    const profile = state.comboProfile;
+    if (!profile.ready || !dailyBrowseStoreLoaded) return null;
+    const allPass = state.comboTopPercent >= SF.MAX_COMBO_TOP_PERCENT;
+    const threshold = allPass ? 0 : Number(profile.threshold);
+    if (!Number.isFinite(threshold) || threshold < 0) return null;
+    return SF.computeComboReferenceBacktest(
+      dailyBrowseStore,
+      profile.computedAt || Date.now(),
+      profile.windowDays,
+      state.comboFormula,
+      threshold
+    );
+  }
+
+  function scheduleReferenceBacktestRefresh() {
+    window.clearTimeout(referenceBacktestTimer);
+    referenceBacktestTimer = 0;
+    if (!referenceBacktestCache) return;
+    const delay = Math.max(
+      1000,
+      referenceBacktestCache.refreshedAt + REFERENCE_BACKTEST_INTERVAL_MS - Date.now()
+    );
+    referenceBacktestTimer = window.setTimeout(() => {
+      referenceBacktestTimer = 0;
+      renderComboReference();
+    }, delay);
+  }
+
+  function ensureReferenceBacktestCache() {
+    if (!dailyBrowseStoreLoaded || !state.comboProfile.ready) return;
+    const ruleKey = getReferenceBacktestRuleKey();
+    const now = Date.now();
+    const cached = referenceBacktestCache;
+    if (
+      cached
+      && cached.ruleKey === ruleKey
+      && cached.result
+      && now - cached.refreshedAt < REFERENCE_BACKTEST_INTERVAL_MS
+    ) {
+      return;
+    }
+    const result = buildReferenceBacktestResult();
+    if (!result) return;
+    referenceBacktestCache = { ruleKey, refreshedAt: now, result };
+    writeReferenceBacktestCache(referenceBacktestCache);
+    scheduleReferenceBacktestRefresh();
+  }
+
+  function refreshReferenceBacktest(announce) {
+    if (!dailyBrowseStoreLoaded) return false;
+    const result = buildReferenceBacktestResult();
+    if (!result) return false;
+    referenceBacktestCache = {
+      ruleKey: getReferenceBacktestRuleKey(),
+      refreshedAt: Date.now(),
+      result
+    };
+    writeReferenceBacktestCache(referenceBacktestCache);
+    scheduleReferenceBacktestRefresh();
+    referenceSignature = '';
+    renderComboReference();
+    if (announce) showToast('已刷新历史回测百分比');
+    return true;
+  }
+
+  function invalidateReferenceBacktestCache() {
+    window.clearTimeout(referenceBacktestTimer);
+    referenceBacktestTimer = 0;
+    referenceBacktestCache = null;
+    referenceSignature = '';
+    writeReferenceBacktestCache(null);
+  }
+
   function renderComboReference() {
     const profile = state.comboProfile;
     const percent = state.comboTopPercent;
@@ -421,6 +541,11 @@
     } else {
       note = '当前阈值热度 ' + formatHeat(threshold) + ' · 保留历史热度前 ' + percent + '%';
     }
+    if (dailyBrowseStoreLoaded) ensureReferenceBacktestCache();
+    const backtest = available && dailyBrowseStoreLoaded && referenceBacktestCache
+      ? referenceBacktestCache.result
+      : null;
+    const refreshedAt = backtest ? referenceBacktestCache.refreshedAt : 0;
 
     const signature = JSON.stringify({
       available,
@@ -428,13 +553,37 @@
       percent,
       threshold,
       note,
-      formula: state.comboFormula
+      formula: state.comboFormula,
+      backtest,
+      refreshedAt
     });
     if (signature === referenceSignature) return;
     referenceSignature = signature;
     els.comboReferenceNote.textContent = note;
+    if (backtest) {
+      const refreshedLabel = formatReferenceBacktestTime(refreshedAt);
+      if (backtest.total > 0) {
+        els.comboReferenceBacktestNote.textContent = '历史回测（上次刷新 ' + refreshedLabel
+          + '，每 24 小时自动刷新）：近 ' + profile.windowDays + ' 天 '
+          + SF.formatNumber(backtest.total) + ' 条样本中，符合要求 '
+          + SF.formatNumber(backtest.passed) + ' 条，占 ' + SF.formatPercent(backtest.percent)
+          + '。每格按刷到时距发布时长的档位标注：回测 = 该档符合占比，占合格 = 该档占全部符合要求样本的比例；每条样本按自己的实际发布时间差判断。规则变化、导入 CSV 或点击「刷新%」会立即刷新。';
+      } else {
+        els.comboReferenceBacktestNote.textContent = '历史回测：当前窗口暂无可用样本（上次刷新 '
+          + refreshedLabel + '）。';
+      }
+      els.comboReferenceBacktestNote.hidden = false;
+    } else {
+      els.comboReferenceBacktestNote.textContent = '';
+      els.comboReferenceBacktestNote.hidden = true;
+    }
+    els.comboReferenceRefresh.disabled = !available || !backtest;
+    els.comboReferenceRefresh.title = backtest
+      ? '上次刷新：' + formatReferenceBacktestTime(refreshedAt)
+        + '；点击使用当前规则和最新历史样本重新计算回测百分比'
+      : '达到启用门槛后可刷新历史回测百分比';
 
-    const tiles = SF.COMBO_REFERENCE_DAY_MARKS.map((days) => {
+    const tiles = SF.COMBO_REFERENCE_DAY_MARKS.map((days, index) => {
       const item = document.createElement('div');
       item.className = 'reference-item'
         + (available ? ' is-ready' : '')
@@ -456,6 +605,40 @@
         }
       }
       item.append(age, value);
+      const bucket = backtest ? backtest.buckets[index] : null;
+      if (bucket) {
+        const stat = document.createElement('span');
+        stat.className = 'reference-backtest';
+        const startingDay = SF.COMBO_REFERENCE_DAY_MARKS[index];
+        const nextDay = SF.COMBO_REFERENCE_DAY_MARKS[index + 1];
+        const range = nextDay === undefined
+          ? startingDay + ' 天及以上'
+          : startingDay + '–' + nextDay + ' 天';
+        if (bucket.total > 0) {
+          stat.textContent = '回测 ' + SF.formatPercent(bucket.percent);
+          stat.title = '距发布 ' + range + '：' + SF.formatNumber(bucket.passed)
+            + ' / ' + SF.formatNumber(bucket.total) + ' 条符合要求（'
+            + SF.formatPercent(bucket.percent) + '）'
+            + (bucket.sharePercent === null
+              ? ''
+              : '；占全部 ' + SF.formatNumber(backtest.passed) + ' 条符合要求的 '
+                + SF.formatPercent(bucket.sharePercent));
+        } else {
+          stat.textContent = '回测 —';
+          stat.classList.add('is-empty');
+          stat.title = '距发布 ' + range + '：暂无历史样本';
+        }
+        item.append(stat);
+        if (bucket.sharePercent !== null) {
+          const share = document.createElement('span');
+          share.className = 'reference-backtest-share';
+          share.textContent = '占合格 ' + SF.formatPercent(bucket.sharePercent);
+          share.title = '该档 ' + SF.formatNumber(bucket.passed) + ' 条符合要求，占全部 '
+            + SF.formatNumber(backtest.passed) + ' 条符合要求的 '
+            + SF.formatPercent(bucket.sharePercent);
+          item.append(share);
+        }
+      }
       return item;
     });
     els.comboReferenceGrid.replaceChildren(...tiles);
@@ -498,9 +681,9 @@
   }
 
   /**
-   * Render one DIV per recent day that has data. The counts come straight from
-   * the local history sample store, so they keep updating while Bilibili tabs
-   * record new video cards.
+   * Render one DIV per latest date that has data, up to DAILY_BROWSE_DAYS. The
+   * counts come straight from the local history sample store, so they keep
+   * updating while Bilibili tabs record new video cards.
    */
   function renderDailyBrowse(now) {
     if (!dailyBrowseStoreLoaded) return;
@@ -530,9 +713,13 @@
   async function loadDailyBrowse() {
     const token = ++dailyBrowseRefreshToken;
     try {
-      const result = await chrome.storage.local.get(SF.VIDEO_SAMPLES_KEY);
+      const result = await chrome.storage.local.get([
+        SF.VIDEO_SAMPLES_KEY,
+        REFERENCE_BACKTEST_CACHE_KEY
+      ]);
       if (token !== dailyBrowseRefreshToken) return;
       dailyBrowseStore = result[SF.VIDEO_SAMPLES_KEY] || null;
+      referenceBacktestCache = readReferenceBacktestCache(result[REFERENCE_BACKTEST_CACHE_KEY]);
     } catch (error) {
       if (token !== dailyBrowseRefreshToken) return;
       dailyBrowseStore = null;
@@ -540,6 +727,8 @@
     dailyBrowseStoreLoaded = true;
     dailyBrowseSignature = '';
     renderDailyBrowse();
+    renderComboReference();
+    scheduleReferenceBacktestRefresh();
   }
 
   function syncComboControl() {
@@ -853,6 +1042,7 @@
     try {
       const response = await request({ type: 'clearVideoSamples' });
       state = SF.normalizeState(response.state);
+      invalidateReferenceBacktestCache();
       syncComboControl();
       showToast('已清空历史样本');
     } catch (error) {
@@ -923,7 +1113,9 @@
           if (response.state) state = SF.normalizeState(response.state);
         }
       }
+      if (added > 0) await loadDailyBrowse();
       syncComboControl();
+      if (added > 0) refreshReferenceBacktest(false);
       if (added > 0) {
         showToast('已追加导入 ' + SF.formatNumber(added) + ' 条样本'
           + (duplicates > 0 ? '，跳过 ' + SF.formatNumber(duplicates) + ' 条重复样本' : '')
@@ -957,6 +1149,9 @@
   els.comboImportFile.addEventListener('change', () => {
     const file = els.comboImportFile.files && els.comboImportFile.files[0];
     if (file) importHistoryFile(file);
+  });
+  els.comboReferenceRefresh.addEventListener('click', () => {
+    refreshReferenceBacktest(true);
   });
 
   els.retentionDaysInput.addEventListener('input', () => {
@@ -1837,14 +2032,26 @@
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== 'local') return;
+    let samplesChanged = false;
     if (changes[SF.VIDEO_SAMPLES_KEY]) {
       dailyBrowseRefreshToken += 1;
       dailyBrowseStore = changes[SF.VIDEO_SAMPLES_KEY].newValue || null;
       dailyBrowseStoreLoaded = true;
       dailyBrowseSignature = '';
       renderDailyBrowse();
+      samplesChanged = true;
     }
     if (changes[SF.STORAGE_KEY]) applyState(changes[SF.STORAGE_KEY].newValue);
+    if (changes[REFERENCE_BACKTEST_CACHE_KEY]) {
+      referenceBacktestCache = readReferenceBacktestCache(
+        changes[REFERENCE_BACKTEST_CACHE_KEY].newValue
+      );
+      referenceSignature = '';
+      renderComboReference();
+      scheduleReferenceBacktestRefresh();
+    } else if (samplesChanged) {
+      renderComboReference();
+    }
   });
 
   // Keep the "today" badge and rolling five-day window accurate when the
@@ -1853,6 +2060,7 @@
     if (document.hidden) return;
     renderStats();
     renderDailyBrowse();
+    renderComboReference();
   });
   (function scheduleDailyBrowseRefresh() {
     const now = Date.now();
@@ -1861,6 +2069,7 @@
     window.setTimeout(() => {
       renderStats();
       renderDailyBrowse();
+      renderComboReference();
       scheduleDailyBrowseRefresh();
     }, Math.max(1000, next.getTime() - now));
   })();

@@ -43,8 +43,8 @@
   const MAX_LEARNED_REPORT = 50;
   const MAX_BLOCKED_REPORT = 1000;
   const RECENT_BLOCK_DAYS = 7;
-  // The options page shows how many video cards were browsed each day for
-  // the most recent five local calendar days that actually have data.
+  // The options page shows how many video cards were browsed on each of the
+  // five most recent local calendar days that actually have data.
   const DAILY_BROWSE_DAYS = 5;
   const BLOCK_REASON_KEYS = ['type', 'combo', 'views'];
   const VIDEO_TYPE = '视频';
@@ -844,6 +844,75 @@
     return high;
   }
 
+  function getComboReferenceBucketIndex(ageDays) {
+    const marks = COMBO_REFERENCE_DAY_MARKS;
+    let index = 0;
+    for (let cursor = 1; cursor < marks.length; cursor += 1) {
+      if (ageDays >= marks[cursor]) index = cursor;
+      else break;
+    }
+    return index;
+  }
+
+  /**
+   * Backtest the reference view counts against the historical samples from
+   * the same window used for the combo threshold. Every sample is judged at
+   * its own scrape-time age (hours since publish) against the reference value
+   * for that exact age, then grouped into the reference-day bucket it had
+   * reached: [0, 1), [1, 2), ..., [7, 14), [14, 30), [30, +infinity).
+   */
+  function computeComboReferenceBacktest(store, now, windowDays, formula, threshold) {
+    const nowNumber = Number(now);
+    const nowMs = Number.isFinite(nowNumber) && nowNumber > 0 ? nowNumber : Date.now();
+    const requestedWindow = Number(windowDays);
+    const window = Number.isFinite(requestedWindow) && requestedWindow > 0
+      ? Math.floor(requestedWindow)
+      : DEFAULT_COMBO_WINDOW_DAYS;
+    const buckets = COMBO_REFERENCE_DAY_MARKS.map((days) => ({
+      days,
+      total: 0,
+      passed: 0,
+      percent: null,
+      sharePercent: null
+    }));
+    const result = { total: 0, passed: 0, percent: null, buckets };
+    if (threshold === null || threshold === undefined || threshold === '') return result;
+    const cutoff = Number(threshold);
+    if (!Number.isFinite(cutoff) || cutoff < 0) return result;
+    const compiled = compileHeatFormula(formula || DEFAULT_COMBO_FORMULA);
+    if (!compiled.ok) return result;
+    const daily = store && store.daily && typeof store.daily === 'object' && !Array.isArray(store.daily)
+      ? store.daily
+      : {};
+    for (const dateKey of recentDateKeys(nowMs, window)) {
+      const list = daily[dateKey];
+      if (!Array.isArray(list)) continue;
+      for (const rawSample of list) {
+        const sample = normalizeVideoSample(rawSample, nowMs);
+        if (!sample) continue;
+        const score = compiled.evaluate(sample[1], sample[0]);
+        if (!Number.isFinite(score) || score < 0) continue;
+        // The reference view count is the smallest view count whose heat
+        // reaches the cutoff, so comparing heat is the same judgment without
+        // running an inverse search for every historical sample.
+        const passed = score >= cutoff;
+        result.total += 1;
+        if (passed) result.passed += 1;
+        const bucket = buckets[getComboReferenceBucketIndex(sample[0] / 24)];
+        bucket.total += 1;
+        if (passed) bucket.passed += 1;
+      }
+    }
+    if (result.total > 0) result.percent = (result.passed / result.total) * 100;
+    for (const bucket of buckets) {
+      if (bucket.total > 0) bucket.percent = (bucket.passed / bucket.total) * 100;
+      if (bucket.total > 0 && result.passed > 0) {
+        bucket.sharePercent = (bucket.passed / result.passed) * 100;
+      }
+    }
+    return result;
+  }
+
   function parseBvid(value) {
     if (value === null || value === undefined) return '';
     const text = String(value)
@@ -1155,10 +1224,11 @@
   }
 
   /**
-   * Count browsed video cards per local calendar day for the most recent
-   * `days` natural days (today included). Days without valid samples are
-   * skipped, and the result is ordered newest first so the options page can
-   * render one DIV per day directly. Each entry is { dateKey, count }.
+   * Count browsed video cards per local calendar day for the latest `days`
+   * dates that have valid samples, going back as far as the store holds data.
+   * Dates after today and days without valid samples are skipped, and the
+   * result is ordered newest first so the options page can render one DIV per
+   * day directly. Each entry is { dateKey, count }.
    */
   function getRecentDailyBrowseCounts(store, now, days) {
     const nowNumber = Number(now);
@@ -1170,8 +1240,14 @@
     const daily = store && store.daily && typeof store.daily === 'object' && !Array.isArray(store.daily)
       ? store.daily
       : {};
+    const todayKey = localDateKey(nowMs);
+    const dateKeys = Object.keys(daily)
+      .filter((key) => DATE_KEY_RE.test(key) && key <= todayKey)
+      .sort()
+      .reverse();
     const result = [];
-    for (const dateKey of recentDateKeys(nowMs, safeDays)) {
+    for (const dateKey of dateKeys) {
+      if (result.length >= safeDays) break;
       const list = daily[dateKey];
       if (!Array.isArray(list)) continue;
       let count = 0;
@@ -1957,6 +2033,7 @@
     computeHeatFromAge,
     computeMinViewsForAge,
     findMinViewsForAge,
+    computeComboReferenceBacktest,
     createVideoSample,
     computeHeatScore,
     computeHeatCutoff,
