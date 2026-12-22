@@ -217,6 +217,10 @@
     const badge = extractTopLeftBadge(card);
     const live = isLiveCard(card, badge);
 
+    // Search courses show a play count but leave the duration span empty.
+    const isCourse = !live && location.hostname === 'search.bilibili.com' &&
+      Boolean(card.querySelector('a[href*="/cheese/play/"]'));
+
     // Newer Bilibili card markup (seen on space pages, rolling out elsewhere):
     // .bili-cover-card uses its own stats and tag row.
     const coverStats = card.querySelector('.bili-cover-card__stats');
@@ -248,9 +252,10 @@
       }
       if (badge && !live) coverCollector.add(badge);
       const coverTypes = live ? formatLiveTypes(coverCollector.labels) : coverCollector.labels;
-      if (!coverDuration && coverTypes.length === 0 && !live) return null;
+      if (!coverDuration && !isCourse && coverTypes.length === 0 && !live) return null;
       return {
         isVideo: Boolean(coverDuration),
+        isCourse,
         live,
         views: coverViews,
         types: coverTypes,
@@ -278,10 +283,11 @@
 
     if (badge && !live) collector.add(badge);
     const types = live ? formatLiveTypes(collector.labels) : collector.labels;
-    if (!duration && types.length === 0 && !live) return null;
+    if (!duration && !isCourse && types.length === 0 && !live) return null;
 
     return {
       isVideo: Boolean(duration),
+      isCourse,
       live,
       views: parseFirstCount(statsElement.querySelector('.bili-video-card__stats--left .bili-video-card__stats--item')),
       types,
@@ -525,7 +531,7 @@
     }
     // Fallback: the owner link also contains the publish date on some cards.
     const owner = card.querySelector(
-      '.bili-video-card__info--owner, .video-card__info--owner, a[href*="space.bilibili.com"]'
+      '.bili-video-card__info--owner, .video-card__info--owner, a[href*="space.bilibili.com"]:not(.bili-filter-owner)'
     );
     if (!owner) return '';
     let text = cleanText(owner.textContent);
@@ -563,7 +569,7 @@
       }
     }
     // Video links often carry the full, untruncated title in a title attribute.
-    for (const link of card.querySelectorAll('a[href*="/video/"][title]:not(.bili-filter-replacement)')) {
+    for (const link of card.querySelectorAll('a[href*="/video/"][title]:not(.bili-filter-replacement a)')) {
       const text = cleanText(link.getAttribute('title'));
       if (text) return text;
     }
@@ -592,7 +598,7 @@
         if (bvid) return bvid;
       }
     }
-    for (const link of card.querySelectorAll('a[href*="/video/"]:not(.bili-filter-replacement)')) {
+    for (const link of card.querySelectorAll('a[href*="/video/"]:not(.bili-filter-replacement a)')) {
       const bvid = SF.parseBvid(link.getAttribute('href') || '');
       if (bvid) return bvid;
     }
@@ -697,7 +703,7 @@
       }
     }
     if (
-      info.isVideo &&
+      (info.isVideo || info.isCourse) &&
       SF.minViewsEnabledForHost(state, location.hostname) &&
       state.minViews > 0 &&
       Number.isFinite(info.views) &&
@@ -1130,46 +1136,139 @@
   function candidateInfo(item) {
     if (!item || item.is_ad || item.ad_info || (item.goto && item.goto !== 'av')) return null;
     const bvid = SF.parseBvid(item.bvid);
-    const title = String(item.title || '').replace(/<\/?em\b[^>]*>/gi, '')
-      .replace(/&quot;/g, '"').replace(/&amp;/g, '&').trim();
+    const titleParts = String(item.title || '').split(/<em\b[^>]*>|<\/em>/gi)
+      .map(part => part.replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+    const title = titleParts.join('').trim();
     if (!bvid || !title || !item.pic) return null;
     return {
       bvid, title, isVideo: true, live: false,
+      duration: formatReplacementDuration(item.duration),
+      danmaku: SF.parseCount(item.video_review ?? item.stat?.danmaku),
       views: SF.parseCount(String(item.stat?.view ?? item.play ?? '')),
-      publishedAt: Number(item.pubdate) * 1000 || null,
+      publishedAt: Number(item.pubdate) > 0 && Number(item.pubdate) <= 8640000000000
+        ? Number(item.pubdate) * 1000 : null,
       types: [item.rcmd_reason?.content, item.badge, item.tname].filter(v => typeof v === 'string' && v),
       author: item.owner?.name || item.author || '',
+      mid: String(item.owner?.mid ?? item.mid ?? ''),
+      titleParts,
       pic: String(item.pic).replace(/^(?:http:)?\/\//, 'https://')
     };
   }
 
-  function replacementCard(info, source) {
+  function formatReplacementCount(views) {
+    if (!Number.isFinite(views)) return '';
+    if (views >= 1e8) return (views / 1e8).toFixed(1) + '亿';
+    if (views >= 1e4) return Number((views / 1e4).toFixed(1)) + '万';
+    return String(views);
+  }
+
+  function formatReplacementDuration(value) {
+    // Search returns m:ss or h:mm:ss, other feeds return seconds.
+    const raw = String(value ?? '').trim();
+    if (!/^\d+(?::[0-5]?\d){0,2}$/.test(raw)) return '';
+    const seconds = raw.split(':').reduce((total, part) => total * 60 + Number(part), 0);
+    if (!Number.isSafeInteger(seconds) || seconds <= 0) return '';
+    const parts = [Math.floor(seconds / 60) % 60, seconds % 60];
+    if (seconds >= 3600) parts.unshift(Math.floor(seconds / 3600));
+    return parts.map(n => String(n).padStart(2, '0')).join(':');
+  }
+
+  function replacementDate(timestamp, now) {
+    const age = now - timestamp;
+    if (age < 60000) return '刚刚';
+    if (age < 3600000) return Math.floor(age / 60000) + '分钟前';
+    if (age < 86400000) return Math.floor(age / 3600000) + '小时前';
+    const days = Math.floor(age / 86400000);
+    if (days === 1) return '昨天';
+    if (days <= 3) return days + '天前';
+    const [year, month, day] = SF.formatBeijingTime(timestamp).slice(0, 10).split('-');
+    const prefix = year === SF.formatBeijingTime(now).slice(0, 4) ? '' : year + '年';
+    return prefix + Number(month) + '月' + Number(day) + '日';
+  }
+
+  function replacementLink(href) {
     const link = document.createElement('a');
-    link.className = 'bili-filter-replacement bili-filter-' + source;
-    link.href = 'https://www.bilibili.com/video/' + info.bvid + '/';
+    link.href = href;
     link.target = '_blank';
     link.rel = 'noopener';
-    link.title = info.title;
+    return link;
+  }
+
+  function replacementCard(info, source, now) {
+    const card = document.createElement('div');
+    card.className = 'bili-filter-replacement bili-filter-' + source;
+    const videoUrl = 'https://www.bilibili.com/video/' + info.bvid + '/';
     const cover = document.createElement('img');
     cover.loading = 'lazy';
-    cover.alt = '';
+    cover.alt = info.title;
     cover.src = info.pic;
+    const media = replacementLink(videoUrl);
+    media.title = info.title;
+    media.className = 'bili-filter-cover';
+    media.append(cover);
+    if (Number.isFinite(info.views) || Number.isFinite(info.danmaku) || info.duration) {
+      const stats = document.createElement('span');
+      stats.className = 'bili-filter-stats';
+      for (const [kind, label, count] of [
+        ['views', '播放量', info.views], ['danmaku', '弹幕量', info.danmaku]
+      ]) {
+        if (!Number.isFinite(count)) continue;
+        const item = document.createElement('span');
+        item.className = 'bili-filter-' + kind;
+        item.setAttribute('aria-label', label + ' ' + count);
+        item.textContent = formatReplacementCount(count);
+        stats.append(item);
+      }
+      if (info.duration) {
+        const duration = document.createElement('span');
+        duration.className = 'bili-filter-duration';
+        duration.textContent = info.duration;
+        stats.append(duration);
+      }
+      media.append(stats);
+    }
     const body = document.createElement('div');
-    const name = document.createElement('strong');
-    name.textContent = info.title;
-    const meta = document.createElement('small');
-    meta.textContent = [info.author, Number.isFinite(info.views) ? SF.formatNumber(info.views) + ' 播放' : '']
-      .filter(Boolean).join(' · ');
-    body.append(name, meta);
-    link.append(cover, body);
-    return link;
+    const name = replacementLink(videoUrl);
+    name.className = 'bili-filter-title';
+    name.title = info.title;
+    info.titleParts.forEach((part, index) => {
+      if (index % 2 === 0) name.append(part);
+      else {
+        const highlight = document.createElement('em');
+        highlight.textContent = part;
+        name.append(highlight);
+      }
+    });
+    body.append(name);
+    if (info.author || info.publishedAt) {
+      const meta = info.author && /^[1-9]\d*$/.test(info.mid)
+        ? replacementLink('https://space.bilibili.com/' + info.mid)
+        : document.createElement('span');
+      meta.className = 'bili-filter-owner';
+      if (info.author) {
+        const author = document.createElement('span');
+        author.className = 'bili-filter-author';
+        author.textContent = info.author;
+        meta.append(author);
+      }
+      if (info.publishedAt) {
+        const date = document.createElement('time');
+        date.dateTime = new Date(info.publishedAt).toISOString();
+        date.title = SF.formatBeijingTime(info.publishedAt);
+        date.textContent = (info.author ? ' · ' : '') + replacementDate(info.publishedAt, now);
+        meta.append(date);
+      }
+      body.append(meta);
+    }
+    card.append(media, body);
+    return card;
   }
 
   // Home uses positional selectors for the two rows beside the carousel.
   // Keep each grid child in place, including while candidates are loading.
-  const HOME_SLOT = 'data-bili-filter-home';
+  const GRID_SLOT = 'data-bili-filter-slot';
   function mountReplacement(slot, node, source) {
-    if (source === 'home') {
+    if (source === 'home' || source === 'search') {
       if (node.parentNode !== slot) slot.append(node);
     } else if (node.previousElementSibling !== slot) {
       slot.after(node);
@@ -1180,15 +1279,15 @@
     const source = feedSource();
     const key = location.origin + location.pathname + location.search;
     if (feed && (feed.key !== key || !source)) {
-      for (const slot of feed.homeSlots) slot.removeAttribute(HOME_SLOT);
+      for (const slot of feed.gridSlots) slot.removeAttribute(GRID_SLOT);
       for (const { node } of feed.cards.values()) node.remove();
       feed = null;
     }
     if (!source) return;
     if (!state.enabled) {
       if (!feed) return;
-      for (const slot of feed.homeSlots) slot.removeAttribute(HOME_SLOT);
-      feed.homeSlots.clear();
+      for (const slot of feed.gridSlots) slot.removeAttribute(GRID_SLOT);
+      feed.gridSlots.clear();
       // Keep assignments and unused candidates for the next toggle.
       for (const [slot, { node }] of feed.cards) {
         node.remove();
@@ -1207,15 +1306,15 @@
     if (!feed && !slots.size) return;
     if (!feed) {
       const page = source === 'search' ? Number(new URLSearchParams(location.search).get('page')) || 1 : 1;
-      feed = { key, source, page, cards: new Map(), homeSlots: new Set(), pool: [], misses: 0 };
+      feed = { key, source, page, cards: new Map(), gridSlots: new Set(), pool: [], misses: 0 };
     }
     const batch = feed;
     if (reset) batch.misses = 0;
-    if (source === 'home') {
-      for (const slot of batch.homeSlots) {
-        if (!slots.has(slot)) slot.removeAttribute(HOME_SLOT);
+    if (source === 'home' || source === 'search') {
+      for (const slot of batch.gridSlots) {
+        if (!slots.has(slot)) slot.removeAttribute(GRID_SLOT);
       }
-      batch.homeSlots = new Set(slots);
+      batch.gridSlots = new Set(slots);
     }
     function allowed(info) {
       if (!info || used.has(info.bvid)) return false;
@@ -1236,7 +1335,7 @@
       while (batch.pool.length) {
         const info = batch.pool.shift();
         if (!allowed(info)) continue;
-        const node = replacementCard(info, source);
+        const node = replacementCard(info, source, now);
         mountReplacement(slot, node, source);
         batch.cards.set(slot, { node, info });
         slots.delete(slot);
@@ -1247,10 +1346,10 @@
       if (!batch.pool.length) break;
     }
     const exhausted = batch.done || batch.misses >= 3;
-    for (const slot of batch.homeSlots) {
+    for (const slot of batch.gridSlots) {
       const mode = slots.has(slot) ? (exhausted ? '' : 'pending') : 'filled';
-      if (!mode) slot.removeAttribute(HOME_SLOT);
-      else if (slot.getAttribute(HOME_SLOT) !== mode) slot.setAttribute(HOME_SLOT, mode);
+      if (!mode) slot.removeAttribute(GRID_SLOT);
+      else if (slot.getAttribute(GRID_SLOT) !== mode) slot.setAttribute(GRID_SLOT, mode);
     }
     if (!slots.size || batch.busy || exhausted || document.hidden) return;
     batch.busy = true;
