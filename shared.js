@@ -1583,6 +1583,7 @@
       titleKeywords: [],
       commentKeywords: [],
       minViewsEnabled: true,
+      searchMinViewsEnabled: true,
       minViews: DEFAULT_MIN_VIEWS,
       comboEnabled: false,
       retentionDays: DEFAULT_RETENTION_DAYS,
@@ -1693,7 +1694,7 @@
   }
 
   const ruleFields = {
-    views: ['minViewsEnabled', 'minViews'],
+    views: ['minViewsEnabled', 'searchMinViewsEnabled', 'minViews'],
     combo: ['comboEnabled', 'comboTopPercent', 'comboWindowDays', 'comboMinSamples', 'comboFormula', 'retentionDays'],
     type: ['blockAllLive', 'blockedTags'],
     title: ['titleEnabled', 'titleKeywords'],
@@ -1711,10 +1712,14 @@
     return result;
   }
 
+  function minViewsEnabledForHost(state, hostname) {
+    return hostname === 'search.bilibili.com' ? state.searchMinViewsEnabled : state.minViewsEnabled;
+  }
+
   function ruleOrder(state) {
     // Sort by switch state even when a rule currently matches nothing.
     const enabled = {
-      views: state.enabled && state.minViewsEnabled,
+      views: state.enabled && (state.minViewsEnabled || state.searchMinViewsEnabled),
       combo: state.enabled && state.comboEnabled,
       type: state.enabled && (state.blockAllLive || state.blockedTags.length > 0),
       title: state.enabled && state.titleEnabled,
@@ -1781,6 +1786,8 @@
       titleEnabled: input.titleEnabled !== false,
       titleKeywords: normalizeKeywords(input.titleKeywords),
       commentKeywords: normalizeKeywords(input.commentKeywords),
+      searchMinViewsEnabled: typeof input.searchMinViewsEnabled === 'boolean'
+        ? input.searchMinViewsEnabled : input.minViewsEnabled !== false,
       minViewsEnabled: typeof input.minViewsEnabled === 'boolean' ? input.minViewsEnabled : true,
       minViews: clampMinViews(input.minViews),
       comboEnabled: typeof input.comboEnabled === 'boolean' ? input.comboEnabled : false,
@@ -2084,6 +2091,7 @@
     BLOCK_REASON_KEYS,
     editRule,
     ruleOrder,
+    minViewsEnabledForHost,
     VIDEO_TYPE,
     HEAT_FORMULA_VERSION,
     DEFAULT_COMBO_FORMULA,

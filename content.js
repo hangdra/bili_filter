@@ -698,7 +698,7 @@
     }
     if (
       info.isVideo &&
-      state.minViewsEnabled &&
+      SF.minViewsEnabledForHost(state, location.hostname) &&
       state.minViews > 0 &&
       Number.isFinite(info.views) &&
       info.views < state.minViews
@@ -1392,6 +1392,7 @@
       previous.titleEnabled !== next.titleEnabled ||
       !sameCommentKeywordSet(previous.titleKeywords, next.titleKeywords) ||
       previous.minViewsEnabled !== next.minViewsEnabled ||
+      previous.searchMinViewsEnabled !== next.searchMinViewsEnabled ||
       previous.minViews !== next.minViews ||
       previous.comboEnabled !== next.comboEnabled ||
       previous.comboTopPercent !== next.comboTopPercent ||

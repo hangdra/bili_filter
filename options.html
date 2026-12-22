@@ -101,11 +101,18 @@
             </div>
           </div>
 
-          <label class="rule-toggle">
-            <span class="rule-toggle-text" id="minViewsEnabledText">已启用</span>
-            <input type="checkbox" id="minViewsEnabled" role="switch" aria-label="启用播放量过滤">
-            <span class="rule-track" aria-hidden="true"><span class="rule-thumb"></span></span>
-          </label>
+          <div class="playback-switches">
+            <label class="rule-toggle">
+              <span class="rule-toggle-text" id="minViewsEnabledText">已启用</span>
+              <input type="checkbox" id="minViewsEnabled" role="switch" aria-label="启用播放量过滤">
+              <span class="rule-track" aria-hidden="true"><span class="rule-thumb"></span></span>
+            </label>
+            <label class="rule-toggle" title="主开关会同步切换搜索页。单独打开此项时，仅过滤搜索页。">
+              <span class="rule-toggle-text">在搜索页生效</span>
+              <input type="checkbox" id="searchMinViewsEnabled" role="switch">
+              <span class="rule-track" aria-hidden="true"><span class="rule-thumb"></span></span>
+            </label>
+          </div>
         </div>
 
         <div class="playback-body">

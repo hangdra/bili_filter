@@ -267,10 +267,12 @@ async function handleMessage(message, sender) {
       return { ok: true, state };
     }
 
+    case 'setSearchMinViewsEnabled':
     case 'setMinViewsEnabled': {
       if (typeof message.enabled !== 'boolean') throw new Error('播放量规则状态无效');
       const { state } = await mutateRule('views', (draft) => {
-        draft.minViewsEnabled = message.enabled;
+        if (message.type === 'setMinViewsEnabled') draft.minViewsEnabled = message.enabled;
+        draft.searchMinViewsEnabled = message.enabled;
       });
       return { ok: true, state };
     }

@@ -60,10 +60,10 @@
       });
     }
 
-    if (state.minViewsEnabled && state.minViews > 0) {
+    if ((state.minViewsEnabled || state.searchMinViewsEnabled) && state.minViews > 0) {
       rules.push({
         icon: 'views',
-        title: '播放量过滤',
+        title: '播放量过滤' + (!state.minViewsEnabled ? '（仅搜索页）' : state.searchMinViewsEnabled ? '' : '（搜索页除外）'),
         detail: '少于 ' + SF.formatNumber(state.minViews) + ' 播放',
         active: state.enabled
       });
@@ -108,7 +108,7 @@
     if (state.titleEnabled && state.titleKeywords.length) return true;
     if (state.blockedTags.length > 0) return true;
     if (state.blockAllLive) return true;
-    if (state.minViewsEnabled && state.minViews > 0) return true;
+    if ((state.minViewsEnabled || state.searchMinViewsEnabled) && state.minViews > 0) return true;
     return state.comboEnabled
       && state.comboProfile.ready
       && state.comboTopPercent < SF.MAX_COMBO_TOP_PERCENT;

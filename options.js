@@ -25,6 +25,7 @@
     statsTagList: byId('statsTagList'),
 
     playbackPanel: byId('playbackPanel'),
+    searchMinViewsEnabled: byId('searchMinViewsEnabled'),
     minViewsEnabled: byId('minViewsEnabled'),
     minViewsEnabledText: byId('minViewsEnabledText'),
     minViewsInput: byId('minViewsInput'),
@@ -288,6 +289,13 @@
     els.offBanner.hidden = state.enabled;
   }
 
+  function setInitialPanelOrder() {
+    const panels = { views: 'playback', combo: 'combo', type: 'tags', title: 'title', comment: 'comment' };
+    SF.ruleOrder(state).forEach((key, index) => {
+      byId(panels[key] + 'Panel').style.order = String(index);
+    });
+  }
+
   function renderStats() {
     const stats = state.stats;
     const now = Date.now();
@@ -306,10 +314,6 @@
     els.reasonType.textContent = SF.formatNumber(type);
     els.reasonViews.textContent = SF.formatNumber(views);
     byId('reasonTitle').textContent = SF.formatNumber(byReason.title);
-    const panels = { views: 'playback', combo: 'combo', type: 'tags', title: 'title', comment: 'comment' };
-    SF.ruleOrder(state).forEach((key, index) => {
-      byId(panels[key] + 'Panel').style.order = String(index);
-    });
     const reasonTotal = combo + type + views + byReason.title;
     const other = Math.max(0, stats.totalBlocked - reasonTotal);
     els.reasonOtherChip.hidden = other <= 0;
@@ -2398,18 +2402,22 @@
     saveComboMinSamples();
   }
 
-  els.minViewsEnabled.addEventListener('change', async () => {
-    const wanted = els.minViewsEnabled.checked;
+  els.minViewsEnabled.addEventListener('change', saveViewsSwitch);
+  els.searchMinViewsEnabled.addEventListener('change', saveViewsSwitch);
+
+  async function saveViewsSwitch(event) {
+    const wanted = event.target.checked;
+    const type = event.target === els.minViewsEnabled ? 'setMinViewsEnabled' : 'setSearchMinViewsEnabled';
     setThresholdError('');
     try {
-      const response = await request({ type: 'setMinViewsEnabled', enabled: wanted });
+      const response = await request({ type, enabled: wanted });
       state = SF.normalizeState(response.state);
       syncThresholdControl();
     } catch (error) {
       syncThresholdControl(true);
       setThresholdError(error.message || '规则状态保存失败，请重试');
     }
-  });
+  }
 
   els.comboEnabled.addEventListener('change', async () => {
     const wanted = els.comboEnabled.checked;
@@ -2660,12 +2668,13 @@
   }
 
   function syncThresholdControl(force) {
+    els.searchMinViewsEnabled.checked = state.searchMinViewsEnabled;
     els.minViewsEnabled.checked = state.minViewsEnabled;
     els.minViewsEnabledText.textContent = state.minViewsEnabled ? '已启用' : '已关闭';
-    els.playbackPanel.classList.toggle('is-disabled', !state.minViewsEnabled);
-    els.minViewsInput.disabled = !state.minViewsEnabled;
+    els.playbackPanel.classList.toggle('is-disabled', !(state.minViewsEnabled || state.searchMinViewsEnabled));
+    els.minViewsInput.disabled = !(state.minViewsEnabled || state.searchMinViewsEnabled);
     for (const button of els.presetButtons.querySelectorAll('button')) {
-      button.disabled = !state.minViewsEnabled;
+      button.disabled = !(state.minViewsEnabled || state.searchMinViewsEnabled);
     }
 
     // A valid value is waiting to be saved. Do not let an older state echo
@@ -2756,7 +2765,7 @@
 
   for (const button of els.presetButtons.querySelectorAll('button')) {
     button.addEventListener('click', () => {
-      if (!state.minViewsEnabled) return;
+      if (!(state.minViewsEnabled || state.searchMinViewsEnabled)) return;
       const value = Number(button.dataset.value);
       if (!Number.isFinite(value)) return;
       window.clearTimeout(thresholdTimer);
@@ -3612,5 +3621,6 @@
       applyState(null);
       showToast('读取设置失败，请刷新页面重试', 'error');
     })
+    .then(setInitialPanelOrder)
     .then(loadDailyBrowse);
 })();

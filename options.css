@@ -519,6 +519,17 @@ button {
   line-height: 1.5;
 }
 
+.playback-panel .panel-head {
+  flex-wrap: wrap;
+}
+
+.playback-switches {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-left: auto;
+}
+
 .rule-toggle {
   display: inline-flex;
   align-items: center;

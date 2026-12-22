@@ -834,3 +834,14 @@ test('latest real edit wins within enabled video rules and survives storage', ()
   assert.equal(SF.ruleOrder(state)[0], 'title');
   assert.equal(state.recentRules.filter(key => key === 'title').length, 1);
 });
+
+test('播放量过滤按域名独立生效，旧配置继承主开关', () => {
+  for (const minViewsEnabled of [true, false]) {
+    assert.equal(SF.normalizeState({ minViewsEnabled }).searchMinViewsEnabled, minViewsEnabled);
+    for (const searchMinViewsEnabled of [true, false]) {
+      const state = SF.normalizeState({ minViewsEnabled, searchMinViewsEnabled });
+      assert.equal(SF.minViewsEnabledForHost(state, 'search.bilibili.com'), searchMinViewsEnabled);
+      assert.equal(SF.minViewsEnabledForHost(state, 'www.bilibili.com'), minViewsEnabled);
+    }
+  }
+});
