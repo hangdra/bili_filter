@@ -6,3 +6,43 @@
 [data-bili-filter-comment-hidden] {
   display: none !important;
 }
+
+.bili-filter-replacement {
+  display: block;
+  min-width: 0;
+  color: var(--text1, #18191c);
+  text-decoration: none;
+  margin-bottom: 20px;
+}
+.bili-filter-replacement img {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  object-fit: cover;
+  border-radius: 8px;
+}
+.bili-filter-replacement strong {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  margin-top: 8px;
+  font: 500 15px/22px sans-serif;
+}
+.bili-filter-replacement:hover strong { color: var(--brand_blue, #00aeec); }
+.bili-filter-replacement small {
+  display: block;
+  margin-top: 5px;
+  font: 13px/18px sans-serif;
+  color: var(--text3, #9499a0);
+}
+.bili-filter-related, .bili-filter-popular {
+  display: flex;
+  gap: 10px;
+  margin-bottom: 12px;
+}
+.bili-filter-related img, .bili-filter-popular img {
+  width: 42%;
+  align-self: start;
+}
+.bili-filter-related strong { margin-top: 0; font-size: 14px; }

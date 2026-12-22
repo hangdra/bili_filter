@@ -27,7 +27,7 @@
   const MIN_COMBO_SAMPLES = 10000;
   const MIN_COMBO_MIN_SAMPLES = 0;
   const MAX_COMBO_MIN_SAMPLES = Number.MAX_SAFE_INTEGER;
-  const MAX_COMBO_SAMPLE_COUNT = 200000;
+  const HISTORY_REVISION_KEY = 'biliHistoryRevision';
   const MAX_VIDEO_SAMPLES_REPORT = 200;
   const MAX_VIDEO_SAMPLES_PER_MESSAGE = 5000;
   const MAX_SAMPLE_AGE_HOURS = 24 * 365 * 100;
@@ -47,7 +47,7 @@
   // The options page shows how many video cards were browsed on each of the
   // five most recent local calendar days that actually have data.
   const DAILY_BROWSE_DAYS = 5;
-  const BLOCK_REASON_KEYS = ['type', 'combo', 'views'];
+  const BLOCK_REASON_KEYS = ['type', 'combo', 'views', 'title'];
   const VIDEO_TYPE = '视频';
   const HEAT_FORMULA_VERSION = 1;
   const DEFAULT_COMBO_FORMULA = 'views / (hours + 8) ^ 0.65';
@@ -1144,10 +1144,9 @@
 
   /**
    * Sample history is grouped by local calendar day to keep storage compact.
-   * Each entry is [ageHoursAtScrape, viewsAtScrape, seenAt, bvid, type, author].
+   * Each entry is [ageHoursAtScrape, viewsAtScrape, seenAt, bvid, type, author, title].
    * Legacy entries missing seenAt are assigned `now` uniformly; missing
-   * BV/type/author fields stay empty. Only the most recent 90 days are retained,
-   * with a hard safety cap for local storage.
+   * BV/type/author/title fields stay empty. Apply the configured retention window.
    */
   function normalizeSampleStore(rawStore, now, retentionDays) {
     const nowNumber = Number(now);
@@ -1173,23 +1172,6 @@
         samples.push(sample);
       }
       if (samples.length > 0) daily[key] = samples;
-    }
-
-    const keys = Object.keys(daily).sort();
-    let total = 0;
-    for (const key of keys) total += daily[key].length;
-    let oldestIndex = 0;
-    while (total > MAX_COMBO_SAMPLE_COUNT && oldestIndex < keys.length) {
-      const key = keys[oldestIndex];
-      const list = daily[key];
-      const remove = Math.min(list.length, total - MAX_COMBO_SAMPLE_COUNT);
-      if (remove >= list.length) {
-        delete daily[key];
-        oldestIndex += 1;
-      } else {
-        daily[key] = list.slice(remove);
-      }
-      total -= remove;
     }
 
     const ordered = {};
@@ -1296,7 +1278,7 @@
     const text = cleanTag(value);
     if (!text) return null;
     const match = text.match(
-      /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(?:北京时间|\(北京时间\)|\+08:?00))?$/u
+      /^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2})(?:\.(\d{1,3}))?)?(?:\s*(?:北京时间|\(北京时间\)|\+08:?00))?$/u
     );
     if (match) {
       const year = Number(match[1]);
@@ -1316,7 +1298,7 @@
       ) {
         return null;
       }
-      return utc - 8 * 3600000;
+      return utc - 8 * 3600000 + Number((match[7] || '').padEnd(3, '0'));
     }
     const parsed = Date.parse(text);
     return Number.isFinite(parsed) ? parsed : null;
@@ -1403,7 +1385,7 @@
           formatDaysValue(sample[0]),
           sample[1],
           exportTime,
-          formatBeijingTime(sample[2]),
+          formatBeijingTime(sample[2]) + (sample[2] % 1000 ? '.' + String(sample[2] % 1000).padStart(3, '0') : ''),
           sample[3],
           sample[4],
           sample[5],
@@ -1413,6 +1395,45 @@
       }
     }
     return { csv: lines.join('\r\n'), count, exportedAt: exportMs, exportTime };
+  }
+
+  // Split only outside quoted fields. Doubled quotes toggle twice, including
+  // when a pair or a UTF-8 character straddles a chunk boundary.
+  async function* historyCsvBatches(file, now, chunkSize = 256 * 1024) {
+    const decoder = new TextDecoder();
+    let header = '', record = '', quoted = false, first = true;
+    let records = [];
+    for (let offset = 0; offset < file.size; offset += chunkSize) {
+      const bytes = await file.slice(offset, offset + chunkSize).arrayBuffer();
+      const more = offset + chunkSize < file.size;
+      const text = decoder.decode(bytes, { stream: more }) + (more ? '' : '\n');
+      for (const ch of text) {
+        if (ch === '"') quoted = !quoted;
+        if (quoted || (ch !== '\n' && ch !== '\r')) {
+          record += ch;
+          if (record.length > 1024 * 1024) throw new Error('CSV 单行过长或引号不匹配');
+          continue;
+        }
+        const line = record;
+        record = '';
+        if (!line.trim()) continue;
+        if (first) {
+          first = false;
+          const cell = parseCsvRows(line)[0]?.[0]?.trim();
+          if (cell && !Number.isFinite(Number(cell))) {
+            header = line + '\n';
+            continue;
+          }
+        }
+        records.push(line);
+        if (records.length === 1000) {
+          yield parseHistoryCsv(header + records.join('\n'), now);
+          records = [];
+        }
+      }
+    }
+    if (quoted) throw new Error('CSV 引号不匹配');
+    if (records.length) yield parseHistoryCsv(header + records.join('\n'), now);
   }
 
   function parseHistoryCsv(text, now) {
@@ -1557,6 +1578,9 @@
       enabled: true,
       commentEnabled: true,
       commentSubEnabled: false,
+      recentRules: [],
+      titleEnabled: true,
+      titleKeywords: [],
       commentKeywords: [],
       minViewsEnabled: true,
       minViews: DEFAULT_MIN_VIEWS,
@@ -1572,7 +1596,7 @@
       stats: {
         totalBlocked: 0,
         daily: {},
-        byReason: { type: 0, combo: 0, views: 0 },
+        byReason: { type: 0, combo: 0, views: 0, title: 0 },
         byTag: {},
         commentBlocked: 0,
         updatedAt: 0
@@ -1652,12 +1676,64 @@
     return Object.fromEntries(entries.slice(0, MAX_LEARNED_TAGS));
   }
 
+  function normalizeKeywords(values) {
+    const keywords = [];
+    const keys = new Set();
+    if (Array.isArray(values)) {
+      for (const value of values) {
+        const keyword = cleanCommentKeyword(value);
+        const key = normalizeCommentKeyword(keyword);
+        if (!key || keys.has(key)) continue;
+        keys.add(key);
+        keywords.push(keyword);
+        if (keywords.length >= MAX_COMMENT_KEYWORDS) break;
+      }
+    }
+    return keywords;
+  }
+
+  const ruleFields = {
+    views: ['minViewsEnabled', 'minViews'],
+    combo: ['comboEnabled', 'comboTopPercent', 'comboWindowDays', 'comboMinSamples', 'comboFormula', 'retentionDays'],
+    type: ['blockAllLive', 'blockedTags'],
+    title: ['titleEnabled', 'titleKeywords'],
+    comment: ['commentEnabled', 'commentSubEnabled', 'commentKeywords']
+  };
+
+  // Keep a short most-recent-first list. No clock or timestamp ties involved.
+  function editRule(state, key, edit) {
+    const snapshot = () => JSON.stringify(ruleFields[key].map(field => state[field]));
+    const before = snapshot();
+    const result = edit(state);
+    if (before !== snapshot()) {
+      state.recentRules = [key, ...state.recentRules.filter(item => item !== key)];
+    }
+    return result;
+  }
+
+  function ruleOrder(state) {
+    // Sort by switch state even when a rule currently matches nothing.
+    const enabled = {
+      views: state.enabled && state.minViewsEnabled,
+      combo: state.enabled && state.comboEnabled,
+      type: state.enabled && (state.blockAllLive || state.blockedTags.length > 0),
+      title: state.enabled && state.titleEnabled,
+      comment: state.commentEnabled
+    };
+    const counts = { ...state.stats.byReason, comment: state.stats.commentBlocked };
+    const recent = state.recentRules || [];
+    const priority = key => enabled[key] && recent.includes(key) ? recent.length - recent.indexOf(key) : 0;
+    return Object.keys(enabled).sort((a, b) =>
+      Number(enabled[b]) - Number(enabled[a]) ||
+      Number(a === 'comment') - Number(b === 'comment') ||
+      priority(b) - priority(a) || counts[b] - counts[a]);
+  }
+
   function normalizeState(raw, now) {
     const input = raw && typeof raw === 'object' ? raw : {};
     const blockedTags = [];
     const blockedKeys = new Set();
-    const commentKeywords = [];
-    const commentKeywordKeys = new Set();
+
     let blockAllLive = input.blockAllLive === true;
     const nowNumber = Number(now);
     const nowMs = Number.isFinite(nowNumber) && nowNumber > 0 ? nowNumber : Date.now();
@@ -1695,24 +1771,16 @@
       if (bareIndex !== -1) blockedTags.splice(bareIndex, 1);
     }
 
-    if (Array.isArray(input.commentKeywords)) {
-      for (const value of input.commentKeywords) {
-        const keyword = cleanCommentKeyword(value);
-        if (!keyword) continue;
-        const key = normalizeCommentKeyword(keyword);
-        if (!key || commentKeywordKeys.has(key)) continue;
-        commentKeywordKeys.add(key);
-        commentKeywords.push(keyword);
-        if (commentKeywords.length >= MAX_COMMENT_KEYWORDS) break;
-      }
-    }
-
     return {
       schemaVersion: SCHEMA_VERSION,
       enabled: typeof input.enabled === 'boolean' ? input.enabled : true,
       commentEnabled: typeof input.commentEnabled === 'boolean' ? input.commentEnabled : true,
       commentSubEnabled: typeof input.commentSubEnabled === 'boolean' ? input.commentSubEnabled : false,
-      commentKeywords,
+      recentRules: Array.isArray(input.recentRules)
+        ? [...new Set(input.recentRules.filter(key => Object.keys(ruleFields).includes(key)))] : [],
+      titleEnabled: input.titleEnabled !== false,
+      titleKeywords: normalizeKeywords(input.titleKeywords),
+      commentKeywords: normalizeKeywords(input.commentKeywords),
       minViewsEnabled: typeof input.minViewsEnabled === 'boolean' ? input.minViewsEnabled : true,
       minViews: clampMinViews(input.minViews),
       comboEnabled: typeof input.comboEnabled === 'boolean' ? input.comboEnabled : false,
@@ -1866,28 +1934,28 @@
     return before - state.blockedTags.length;
   }
 
-  function addCommentKeyword(state, rawKeyword) {
+  function addCommentKeyword(state, rawKeyword, field = 'commentKeywords') {
     const keyword = cleanCommentKeyword(rawKeyword);
     if (!keyword) return { added: false, reason: 'invalid' };
     const key = normalizeCommentKeyword(keyword);
-    const list = Array.isArray(state.commentKeywords) ? state.commentKeywords : [];
+    const list = Array.isArray(state[field]) ? state[field] : [];
     if (list.some((item) => normalizeCommentKeyword(item) === key)) {
       return { added: false, reason: 'duplicate' };
     }
     if (list.length >= MAX_COMMENT_KEYWORDS) return { added: false, reason: 'limit' };
     list.push(keyword);
-    state.commentKeywords = list;
+    state[field] = list;
     return { added: true, keyword };
   }
 
-  function removeCommentKeyword(state, rawKeyword) {
+  function removeCommentKeyword(state, rawKeyword, field = 'commentKeywords') {
     const key = normalizeCommentKeyword(rawKeyword);
     if (!key) return false;
-    const list = Array.isArray(state.commentKeywords) ? state.commentKeywords : [];
+    const list = Array.isArray(state[field]) ? state[field] : [];
     const index = list.findIndex((item) => normalizeCommentKeyword(item) === key);
     if (index === -1) return false;
     list.splice(index, 1);
-    state.commentKeywords = list;
+    state[field] = list;
     return true;
   }
 
@@ -1997,7 +2065,7 @@
     MIN_COMBO_SAMPLES,
     MIN_COMBO_MIN_SAMPLES,
     MAX_COMBO_MIN_SAMPLES,
-    MAX_COMBO_SAMPLE_COUNT,
+    HISTORY_REVISION_KEY,
     MAX_VIDEO_SAMPLES_REPORT,
     MAX_VIDEO_SAMPLES_PER_MESSAGE,
     DEFAULT_RETENTION_DAYS,
@@ -2014,6 +2082,8 @@
     RECENT_BLOCK_DAYS,
     DAILY_BROWSE_DAYS,
     BLOCK_REASON_KEYS,
+    editRule,
+    ruleOrder,
     VIDEO_TYPE,
     HEAT_FORMULA_VERSION,
     DEFAULT_COMBO_FORMULA,
@@ -2048,6 +2118,7 @@
     validateHeatFormula,
     normalizeComboFormula,
     localDateKey,
+    recentDateKeys,
     parseBvid,
     formatSampleType,
     normalizeStats,
@@ -2074,6 +2145,7 @@
     parseBeijingTime,
     formatHistoryCsv,
     parseHistoryCsv,
+    historyCsvBatches,
     computeComboProfile,
     createDefaultState,
     normalizeState,

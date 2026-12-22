@@ -305,7 +305,12 @@
     els.reasonCombo.textContent = SF.formatNumber(combo);
     els.reasonType.textContent = SF.formatNumber(type);
     els.reasonViews.textContent = SF.formatNumber(views);
-    const reasonTotal = combo + type + views;
+    byId('reasonTitle').textContent = SF.formatNumber(byReason.title);
+    const panels = { views: 'playback', combo: 'combo', type: 'tags', title: 'title', comment: 'comment' };
+    SF.ruleOrder(state).forEach((key, index) => {
+      byId(panels[key] + 'Panel').style.order = String(index);
+    });
+    const reasonTotal = combo + type + views + byReason.title;
     const other = Math.max(0, stats.totalBlocked - reasonTotal);
     els.reasonOtherChip.hidden = other <= 0;
     els.reasonOther.textContent = SF.formatNumber(other);
@@ -1834,15 +1839,7 @@
       scheduleObservationDraw();
     });
     els.comboObserveClose.focus();
-    chrome.storage.local.get(SF.VIDEO_SAMPLES_KEY).then((result) => {
-      if (!observe.open) return;
-      dailyBrowseStore = result[SF.VIDEO_SAMPLES_KEY] || null;
-      dailyBrowseStoreLoaded = true;
-      dailyBrowseSignature = '';
-      renderDailyBrowse();
-      renderComboReference();
-      refreshObservationData(observe.observedAt);
-    }).catch(() => {});
+    loadDailyBrowse();
   }
 
   function forceCloseObservationModal() {
@@ -1866,6 +1863,8 @@
       observe.frame = 0;
     }
     els.comboObserveModal.hidden = true;
+    observe.points = [];
+    loadDailyBrowse();
     document.body.classList.remove('observe-open');
     els.comboObserveData.focus();
   }
@@ -2120,7 +2119,9 @@
     if (!dailyBrowseStoreLoaded) return;
     const nowNumber = Number(now);
     const nowMs = Number.isFinite(nowNumber) && nowNumber > 0 ? nowNumber : Date.now();
-    const items = SF.getRecentDailyBrowseCounts(dailyBrowseStore, nowMs, SF.DAILY_BROWSE_DAYS);
+    const counts = dailyBrowseStore?.info.counts || {};
+    const items = Object.keys(counts).sort().reverse().slice(0, SF.DAILY_BROWSE_DAYS)
+      .map(dateKey => ({ dateKey, count: counts[dateKey] }));
     const todayKey = SF.localDateKey(nowMs);
     const signature = JSON.stringify([todayKey, items]);
     if (signature === dailyBrowseSignature) return;
@@ -2141,20 +2142,43 @@
     els.comboDailyBrowseEmpty.hidden = items.length > 0;
   }
 
+  const limitInput = document.getElementById('sampleLimit');
+  const limitSave = document.getElementById('saveSampleLimit');
+  const historyStatus = document.getElementById('historyStatus');
+  limitSave.addEventListener('click', async () => {
+    const limit = limitInput.valueAsNumber;
+    if (!Number.isSafeInteger(limit) || limit < 0) return showToast('请输入非负整数', 'error');
+    if (limit && !window.confirm('最多保留 ' + limit + ' 条记录。超出的历史记录将立即删除，继续吗？')) return;
+    try {
+      await request({ type: 'setSampleLimit', limit });
+      await loadDailyBrowse();
+      showToast('已保存记录上限');
+    } catch (error) { showToast(error.message, 'error'); }
+  });
+
   async function loadDailyBrowse() {
     const token = ++dailyBrowseRefreshToken;
+    const full = observe.open;
     try {
-      const result = await chrome.storage.local.get([
-        SF.VIDEO_SAMPLES_KEY,
-        REFERENCE_BACKTEST_CACHE_KEY
+      const [store, result] = await Promise.all([
+        globalThis.SampleDB.read(Date.now(), full ? state.retentionDays : state.comboWindowDays, full ? 'full' : 'scores'),
+        chrome.storage.local.get(REFERENCE_BACKTEST_CACHE_KEY)
       ]);
       if (token !== dailyBrowseRefreshToken) return;
-      dailyBrowseStore = result[SF.VIDEO_SAMPLES_KEY] || null;
+      dailyBrowseStore = store;
+      const total = Object.values(store.info.counts).reduce((sum, n) => sum + n, 0);
+      historyStatus.textContent = 'IndexedDB 本地历史 · ' + SF.formatNumber(total) + ' 条';
+      if (limitInput.defaultValue !== String(store.info.limit)) {
+        limitInput.defaultValue = limitInput.value = String(store.info.limit);
+      }
+      limitSave.disabled = false;
       referenceBacktestCache = readReferenceBacktestCache(result[REFERENCE_BACKTEST_CACHE_KEY]);
     } catch (error) {
       if (token !== dailyBrowseRefreshToken) return;
-      dailyBrowseStore = null;
+      historyStatus.textContent = '无法读取历史数据，请刷新重试。' + error.message;
+      return;
     }
+    if (full && observe.open) refreshObservationData(observe.observedAt);
     dailyBrowseStoreLoaded = true;
     dailyBrowseSignature = '';
     renderDailyBrowse();
@@ -2436,19 +2460,9 @@
 
   async function exportHistoryData() {
     try {
-      // Persist legacy samples' scrape time before formatting, so history that
-      // had no timestamp gets one stable "now" instead of shifting on every
-      // export.
       const prepared = await request({ type: 'prepareVideoSampleExport' });
       if (prepared.state) state = SF.normalizeState(prepared.state);
-      const result = await chrome.storage.local.get(SF.VIDEO_SAMPLES_KEY);
-      const now = Date.now();
-      const exported = SF.formatHistoryCsv(
-        result[SF.VIDEO_SAMPLES_KEY],
-        now,
-        now,
-        state.retentionDays
-      );
+      const exported = await globalThis.SampleDB.read(Date.now(), state.retentionDays, 'csv');
       if (!exported.count) {
         showToast('暂无可导出的历史样本', 'info');
         return;
@@ -2460,7 +2474,7 @@
         && typeof navigator.share === 'function'
         && typeof navigator.canShare === 'function') {
         try {
-          const file = new File(['\ufeff' + exported.csv], filename, { type: 'text/csv' });
+          const file = new File(exported.parts, filename, { type: 'text/csv' });
           if (navigator.canShare({ files: [file] })) {
             await navigator.share({ files: [file], title: filename });
             showToast('已导出 ' + SF.formatNumber(exported.count) + ' 条样本');
@@ -2472,7 +2486,7 @@
           throw error;
         }
       }
-      const blob = new Blob(['\ufeff' + exported.csv], { type: 'text/csv;charset=utf-8' });
+      const blob = new Blob(exported.parts, { type: 'text/csv;charset=utf-8' });
       const url = URL.createObjectURL(blob);
       const link = document.createElement('a');
       link.href = url;
@@ -2519,14 +2533,18 @@
 
   async function importHistoryFile(file) {
     if (!file) return;
-    if (file.size > 20 * 1024 * 1024) {
-      showToast('文件过大，最多支持 20 MB', 'error');
-      els.comboImportFile.value = '';
-      return;
-    }
-    let parsed;
+    const now = Date.now();
+    const parsed = { total: 0, skipped: 0 };
+    let firstSeen = Infinity, lastSeen = 0;
     try {
-      parsed = SF.parseHistoryCsv(await file.text(), Date.now());
+      for await (const part of SF.historyCsvBatches(file, now)) {
+        parsed.total += part.total;
+        parsed.skipped += part.skipped;
+        for (const group of part.groups) {
+          firstSeen = Math.min(firstSeen, group.seenAt);
+          lastSeen = Math.max(lastSeen, group.seenAt);
+        }
+      }
     } catch (error) {
       showToast('读取文件失败，请重试', 'error');
       els.comboImportFile.value = '';
@@ -2538,15 +2556,13 @@
       return;
     }
 
-    const firstTime = SF.formatBeijingTime(parsed.groups[0].seenAt);
-    const timeSummary = parsed.groups.length === 1
-      ? firstTime
-      : firstTime + ' 等 ' + parsed.groups.length + ' 个刷到时间';
+    const timeSummary = SF.formatBeijingTime(firstSeen)
+      + (firstSeen === lastSeen ? '' : ' 至 ' + SF.formatBeijingTime(lastSeen));
     const skippedLine = parsed.skipped > 0 ? '\n将忽略 ' + parsed.skipped + ' 行无效数据。' : '';
     const confirmed = window.confirm(
       '导入 ' + SF.formatNumber(parsed.total) + ' 条样本？\n'
       + '刷到时间（北京时间）：' + timeSummary + skippedLine + '\n\n'
-      + '导入会按 BV 号和刷到时间自动去重，再追加到现有历史样本；现有样本不会被删除。'
+      + '导入会按 BV 号和刷到时间自动去重，再追加到现有历史样本；保留天数和记录上限仍然生效。'
     );
     if (!confirmed) {
       els.comboImportFile.value = '';
@@ -2561,18 +2577,18 @@
     let added = 0;
     let duplicates = 0;
     try {
-      for (const group of parsed.groups) {
-        for (let index = 0; index < group.samples.length; index += SF.MAX_VIDEO_SAMPLES_PER_MESSAGE) {
-          const batch = group.samples.slice(index, index + SF.MAX_VIDEO_SAMPLES_PER_MESSAGE);
-          const response = await request({
-            type: 'importVideoSamples',
-            samples: batch,
-            seenAt: group.seenAt
-          });
-          added += Number(response.added) || 0;
-          duplicates += Number(response.duplicates) || 0;
-          if (response.state) state = SF.normalizeState(response.state);
-        }
+      let processed = 0;
+      for await (const part of SF.historyCsvBatches(file, now)) {
+        if (!part.total) continue;
+        const batch = part.groups.flatMap(group => group.samples);
+        processed += batch.length;
+        const response = await request({
+          type: 'importVideoSamples', samples: batch, seenAt: batch[0][2],
+          more: processed < parsed.total
+        });
+        added += Number(response.added) || 0;
+        duplicates += Number(response.duplicates) || 0;
+        if (response.state) state = SF.normalizeState(response.state);
       }
       if (added > 0) await loadDailyBrowse();
       syncComboControl();
@@ -2587,7 +2603,8 @@
         showToast('没有样本被保存：刷到时间已超出数据保留期', 'error');
       }
     } catch (error) {
-      showToast(error.message || '导入失败，请重试', 'error');
+      if (added) await loadDailyBrowse();
+      showToast((added ? '已保存 ' + added + ' 条，' : '') + (error.message || '导入失败，请重试'), 'error');
     } finally {
       importing = false;
       els.comboImport.disabled = false;
@@ -3123,11 +3140,12 @@
     els.commentSubEnabled.disabled = commentBusy;
   }
 
-  function createCommentKeywordChip(keyword) {
+  function createCommentKeywordChip(keyword, isTitle = false) {
+    const subject = isTitle ? '视频标题' : '评论内容';
     const chip = document.createElement('div');
     chip.className = 'blocked-chip';
     chip.dataset.keyword = keyword;
-    chip.title = '评论内容包含「' + keyword + '」时会被隐藏';
+    chip.title = subject + '包含「' + keyword + '」时会被隐藏';
 
     const label = document.createElement('span');
     label.className = 'chip-label';
@@ -3137,9 +3155,9 @@
     removeButton.type = 'button';
     removeButton.className = 'chip-remove';
     removeButton.title = '移除关键词/表情';
-    removeButton.setAttribute('aria-label', '移除评论屏蔽 ' + keyword);
+    removeButton.setAttribute('aria-label', '移除' + subject + '屏蔽 ' + keyword);
     removeButton.innerHTML = ICONS.close;
-    removeButton.addEventListener('click', () => removeCommentKeyword(keyword));
+    removeButton.addEventListener('click', () => isTitle ? updateTitle('removeTitleKeyword', { keyword }) : removeCommentKeyword(keyword));
 
     chip.append(label, removeButton);
     return chip;
@@ -3157,7 +3175,7 @@
       els.commentKeywordList.replaceChildren(empty);
       return;
     }
-    els.commentKeywordList.replaceChildren(...keywords.map(createCommentKeywordChip));
+    els.commentKeywordList.replaceChildren(...keywords.map(keyword => createCommentKeywordChip(keyword)));
   }
 
   async function addCommentKeyword(rawKeyword) {
@@ -3466,6 +3484,34 @@
   // State sync
   // ---------------------------------------------------------------------------
 
+  let renderedTitles = '';
+  async function updateTitle(type, data = {}) {
+    const error = byId('titleKeywordError');
+    error.hidden = true;
+    try {
+      const response = await request({ type, ...data });
+      applyState(response.state);
+      return true;
+    } catch (e) {
+      byId('titleEnabled').checked = state.titleEnabled;
+      error.textContent = e.message;
+      error.hidden = false;
+      return false;
+    }
+  }
+
+  byId('titleEnabled').addEventListener('change', event =>
+    updateTitle('setTitleEnabled', { enabled: event.target.checked }));
+  byId('addTitleKeywordForm').addEventListener('submit', async event => {
+    event.preventDefault();
+    const input = byId('titleKeywordInput');
+    const keyword = input.value;
+    if (await updateTitle('addTitleKeyword', { keyword }) && input.value === keyword) input.value = '';
+  });
+  byId('clearTitleKeywords').addEventListener('click', () => {
+    if (window.confirm('确定清空全部视频标题关键词？')) updateTitle('clearTitleKeywords');
+  });
+
   function applyState(value) {
     state = SF.normalizeState(value);
     renderMaster();
@@ -3475,6 +3521,15 @@
     syncFormulaControl();
     syncRetentionControl();
     renderCommentControls();
+    byId('titleEnabled').checked = state.titleEnabled;
+    byId('titleEnabledText').textContent = state.titleEnabled ? '已启用' : '已关闭';
+    const titles = JSON.stringify(state.titleKeywords);
+    if (titles !== renderedTitles) {
+      renderedTitles = titles;
+      byId('titleKeywordCount').textContent = state.titleKeywords.length;
+      byId('clearTitleKeywords').disabled = !state.titleKeywords.length;
+      byId('titleKeywordList').replaceChildren(...state.titleKeywords.map(k => createCommentKeywordChip(k, true)));
+    }
 
     // Block-count updates write state frequently while the user browses in
     // another tab. Rebuilding every chip on each such update would be wasted
@@ -3502,17 +3557,9 @@
 
   chrome.storage.onChanged.addListener((changes, areaName) => {
     if (areaName !== 'local') return;
-    let samplesChanged = false;
-    if (changes[SF.VIDEO_SAMPLES_KEY]) {
-      dailyBrowseRefreshToken += 1;
-      dailyBrowseStore = changes[SF.VIDEO_SAMPLES_KEY].newValue || null;
-      dailyBrowseStoreLoaded = true;
-      dailyBrowseSignature = '';
-      renderDailyBrowse();
-      samplesChanged = true;
-      if (observe.open) refreshObservationData(observe.observedAt);
-    }
+    const previousWindow = state.comboWindowDays;
     if (changes[SF.STORAGE_KEY]) applyState(changes[SF.STORAGE_KEY].newValue);
+    if (changes[SF.HISTORY_REVISION_KEY] || state.comboWindowDays !== previousWindow) loadDailyBrowse();
     if (changes[REFERENCE_BACKTEST_CACHE_KEY]) {
       referenceBacktestCache = readReferenceBacktestCache(
         changes[REFERENCE_BACKTEST_CACHE_KEY].newValue
@@ -3520,8 +3567,6 @@
       referenceSignature = '';
       renderComboReference();
       scheduleReferenceBacktestRefresh();
-    } else if (samplesChanged) {
-      renderComboReference();
     }
   });
 

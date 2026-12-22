@@ -65,7 +65,7 @@
   let scanTimer = 0;
   let pendingFull = false;
   const reportedCards = new WeakSet();
-  const reportedSampleCards = new WeakSet();
+  const reportedSampleCards = new WeakMap();
   const countedTargets = new WeakSet();
   const countedCommentTargets = new WeakSet();
   let pendingBlockedEvents = [];
@@ -672,6 +672,8 @@
 
   function getHideReason(info, heatScore) {
     if (!state.enabled) return null;
+    if (info.isVideo && !info.live && state.titleEnabled && state.titleKeywords.length &&
+        SF.findCommentKeyword(state.titleKeywords, info.title)) return { reason: 'title' };
     if (info.live && state.blockAllLive) {
       return { reason: 'type', tag: SF.LIVE_TYPE_GROUP };
     }
@@ -992,22 +994,21 @@
   function reportVideoSamples(samples, seenAt) {
     for (let index = 0; index < samples.length; index += SF.MAX_VIDEO_SAMPLES_REPORT) {
       const batch = samples.slice(index, index + SF.MAX_VIDEO_SAMPLES_REPORT);
-      try {
-        const request = chrome.runtime.sendMessage({
-          type: 'recordVideoSamples',
-          samples: batch,
-          seenAt
-        });
-        if (request && typeof request.catch === 'function') request.catch(() => {});
-      } catch (error) {
-        // Extension reloaded or context invalidated: nothing useful to do.
-      }
+      // Retry the original timestamps if the background was suspended before
+      // the reply. A committed first attempt will be deduplicated by IndexedDB.
+      const send = async () => {
+        const response = await chrome.runtime.sendMessage({ type: 'recordVideoSamples', samples: batch, seenAt });
+        if (!response?.ok) throw new Error(response?.error || '后台未响应');
+      };
+      send().catch(() => {
+        setTimeout(() => send().catch(error => console.warn('B站过滤器历史保存失败', error)), 1000);
+      });
     }
   }
 
   function sendBlockedReport(events) {
     if (!events.length) return;
-    const byReason = { type: 0, combo: 0, views: 0 };
+    const byReason = { type: 0, combo: 0, views: 0, title: 0 };
     const byTag = {};
     for (const event of events) {
       if (!event || !Object.prototype.hasOwnProperty.call(byReason, event.reason)) continue;
@@ -1082,6 +1083,155 @@
     return heatEvaluator;
   }
 
+  // Keep replacement cards separate from the site's Vue components. Each
+  // hidden layout item owns at most one replacement, even across rescans.
+  let feed = null;
+  function feedSource() {
+    const { hostname, pathname, search } = location;
+    if (hostname === 'www.bilibili.com') {
+      if (pathname === '/') return 'home';
+      if (/^\/v\/popular\/all\/?$/.test(pathname)) return 'popular';
+      if (SF.parseBvid(pathname)) return 'related';
+    }
+    if (hostname === 'search.bilibili.com' && /^\/(all|video)\/?$/.test(pathname)
+        && new URLSearchParams(search).get('keyword')) return 'search';
+    return '';
+  }
+
+  async function fetchCandidates(batch) {
+    const page = ++batch.page;
+    let path;
+    if (batch.source === 'home') {
+      path = 'wbi/index/top/feed/rcmd?fresh_type=4&ps=30&fresh_idx=' + page + '&fresh_idx_1h=' + page;
+    } else if (batch.source === 'popular') {
+      path = 'popular?ps=20&pn=' + page;
+    } else if (batch.source === 'related') {
+      path = 'archive/related?bvid=' + SF.parseBvid(location.pathname);
+    } else {
+      const query = new URLSearchParams(location.search);
+      const params = new URLSearchParams({ search_type: 'video', page: String(page) });
+      for (const key of ['keyword', 'order', 'duration', 'tids', 'pubtime_begin_s', 'pubtime_end_s']) {
+        if (query.has(key)) params.set(key, query.get(key));
+      }
+      path = 'search/type?' + params;
+    }
+    const response = await fetch('https://api.bilibili.com/x/web-interface/' + path, {
+      credentials: 'include', signal: AbortSignal.timeout(10000)
+    });
+    if (!response.ok) throw new Error('视频列表请求失败');
+    const { code, data } = await response.json();
+    if (code !== 0 || !data) throw new Error('视频列表不可用');
+    const items = data.item || data.list || data.result || data;
+    if (!Array.isArray(items) || !items.length || data.no_more || page >= data.numPages ||
+        batch.source === 'related') batch.done = true;
+    return Array.isArray(items) ? items : [];
+  }
+
+  function candidateInfo(item) {
+    if (!item || item.is_ad || item.ad_info || (item.goto && item.goto !== 'av')) return null;
+    const bvid = SF.parseBvid(item.bvid);
+    const title = String(item.title || '').replace(/<\/?em\b[^>]*>/gi, '')
+      .replace(/&quot;/g, '"').replace(/&amp;/g, '&').trim();
+    if (!bvid || !title || !item.pic) return null;
+    return {
+      bvid, title, isVideo: true, live: false,
+      views: SF.parseCount(String(item.stat?.view ?? item.play ?? '')),
+      publishedAt: Number(item.pubdate) * 1000 || null,
+      types: [item.rcmd_reason?.content, item.badge, item.tname].filter(v => typeof v === 'string' && v),
+      author: item.owner?.name || item.author || '',
+      pic: String(item.pic).replace(/^(?:http:)?\/\//, 'https://')
+    };
+  }
+
+  function replacementCard(info, source) {
+    const link = document.createElement('a');
+    link.className = 'bili-filter-replacement bili-filter-' + source;
+    link.href = 'https://www.bilibili.com/video/' + info.bvid + '/';
+    link.target = '_blank';
+    link.rel = 'noopener';
+    link.title = info.title;
+    const cover = document.createElement('img');
+    cover.loading = 'lazy';
+    cover.alt = '';
+    cover.src = info.pic;
+    const body = document.createElement('div');
+    const name = document.createElement('strong');
+    name.textContent = info.title;
+    const meta = document.createElement('small');
+    meta.textContent = [info.author, Number.isFinite(info.views) ? SF.formatNumber(info.views) + ' 播放' : '']
+      .filter(Boolean).join(' · ');
+    body.append(name, meta);
+    link.append(cover, body);
+    return link;
+  }
+
+  function refill(entries, evaluate, now, reset) {
+    const source = feedSource();
+    const key = location.origin + location.pathname + location.search;
+    if (feed && (feed.key !== key || !state.enabled || !source)) {
+      for (const { node } of feed.cards.values()) node.remove();
+      feed = null;
+    }
+    if (!source || !state.enabled) return;
+    const slots = new Set();
+    const used = new Set([SF.parseBvid(location.pathname)]);
+    const selector = { home: '.bili-video-card,.floor-single-card,.bili-live-card',
+      search: '.bili-video-card', popular: '.video-card', related: '.video-page-card-small,.video-card-ad-small' };
+    for (const { card, info, target } of entries) {
+      if (info.bvid) used.add(info.bvid);
+      if (target?.hasAttribute(HIDDEN_ATTR) && card.matches(selector[source])) slots.add(target);
+    }
+    if (!feed && !slots.size) return;
+    if (!feed) {
+      const page = source === 'search' ? Number(new URLSearchParams(location.search).get('page')) || 1 : 1;
+      feed = { key, source, page, cards: new Map(), pool: [], misses: 0 };
+    }
+    const batch = feed;
+    if (reset) batch.misses = 0;
+    function allowed(info) {
+      if (!info || used.has(info.bvid)) return false;
+      const sample = evaluate && SF.createVideoSample(info.views, info.publishedAt, now);
+      return !getHideReason(info, sample ? evaluate(sample[1], sample[0]) : null);
+    }
+    for (const [slot, { node, info }] of batch.cards) {
+      if (!slots.has(slot) || node.parentNode !== slot.parentNode || !allowed(info)) {
+        node.remove();
+        batch.cards.delete(slot);
+      } else {
+        slots.delete(slot);
+        used.add(info.bvid);
+      }
+    }
+    for (const slot of slots) {
+      while (batch.pool.length) {
+        const info = batch.pool.shift();
+        if (!allowed(info)) continue;
+        const node = replacementCard(info, source);
+        slot.after(node);
+        batch.cards.set(slot, { node, info });
+        slots.delete(slot);
+        used.add(info.bvid);
+        batch.misses = 0;
+        break;
+      }
+      if (!batch.pool.length) break;
+    }
+    if (!slots.size || batch.busy || batch.done || batch.misses >= 3 || document.hidden) return;
+    batch.busy = true;
+    fetchCandidates(batch).then(items => {
+      if (feed !== batch) return;
+      batch.pool = items.map(candidateInfo).filter(Boolean);
+      batch.misses++;
+    }).catch(() => {
+      batch.done = true;
+    }).finally(() => {
+      window.setTimeout(() => {
+        batch.busy = false;
+        if (feed === batch) scheduleScan(false);
+      }, 600);
+    });
+  }
+
   function scan(full) {
     if (full && stateReady) clearAllHidden();
 
@@ -1112,7 +1262,7 @@
         for (const type of info.types) labels.add(type);
         for (const label of labels) typeReports.push(label);
       }
-      if (!reportedSampleCards.has(card) && info.isVideo) {
+      if (info.isVideo && reportedSampleCards.get(card) !== (info.bvid || '')) {
         const sample = SF.createVideoSample(info.views, info.publishedAt, now, {
           bvid: info.bvid,
           type: SF.formatSampleType(info.isVideo, info.types),
@@ -1120,7 +1270,7 @@
           title: info.title
         });
         if (sample) {
-          reportedSampleCards.add(card);
+          reportedSampleCards.set(card, info.bvid || '');
           sampleReports.push(sample);
         }
       }
@@ -1142,6 +1292,7 @@
       for (const entry of entries) {
         try {
           const target = getHideTarget(entry.card);
+          entry.target = target;
           let heatScore = null;
           if (comboEvaluator) {
             const sample = SF.createVideoSample(entry.info.views, entry.info.publishedAt, now);
@@ -1162,6 +1313,7 @@
       }
     }
 
+    if (stateReady) refill(entries, comboEvaluator, now, full);
     if (typeReports.length > 0) reportTypes(typeReports);
     if (sampleReports.length > 0) reportVideoSamples(sampleReports, now);
   }
@@ -1201,6 +1353,8 @@
     const blockingChanged =
       !stateReady ||
       previous.enabled !== next.enabled ||
+      previous.titleEnabled !== next.titleEnabled ||
+      !sameCommentKeywordSet(previous.titleKeywords, next.titleKeywords) ||
       previous.minViewsEnabled !== next.minViewsEnabled ||
       previous.minViews !== next.minViews ||
       previous.comboEnabled !== next.comboEnabled ||
@@ -1284,6 +1438,7 @@
   window.addEventListener('pagehide', flushBlockedReports);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden') flushBlockedReports();
+    else scheduleScan(false);
   });
 
   chrome.storage.onChanged.addListener((changes, areaName) => {

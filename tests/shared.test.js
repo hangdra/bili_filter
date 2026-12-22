@@ -358,7 +358,7 @@ test('normalizeState migrates old state and forbids blocking the built-in video 
   assert.equal(state.comboProfile.formulaVersion, 1);
   assert.equal(state.stats.totalBlocked, 0);
   assert.deepEqual(state.stats.daily, {});
-  assert.deepEqual(state.stats.byReason, { type: 0, combo: 0, views: 0 });
+  assert.deepEqual(state.stats.byReason, { type: 0, combo: 0, views: 0, title: 0 });
   assert.deepEqual(state.stats.byTag, {});
   assert.equal(SF.isNonBlockableType('视频'), true);
   assert.equal(SF.addBlockedTag(state, '视频').reason, 'locked');
@@ -548,7 +548,7 @@ test('block breakdown records reasons and matched blocked types', () => {
 
   assert.equal(state.stats.totalBlocked, 6);
   assert.equal(state.stats.commentBlocked, 0);
-  assert.deepEqual(state.stats.byReason, { type: 2, combo: 2, views: 2 });
+  assert.deepEqual(state.stats.byReason, { type: 2, combo: 2, views: 2, title: 0 });
   assert.deepEqual(state.stats.byTag, { 广告: 1, 游戏: 1 });
 
   SF.recordCommentBlockedCount(state, 4, now);
@@ -775,4 +775,62 @@ test('recent daily browse counts list the five most recent dates with data, newe
     { dateKey: SF.localDateKey(now - 12 * DAY), count: 1 },
     { dateKey: SF.localDateKey(now - 30 * DAY), count: 1 }
   ]);
+});
+
+test('title keywords are independent, normalized and counted separately', () => {
+  const state = SF.normalizeState({ titleKeywords: [' Ａbc ', 'abc'], commentKeywords: ['abc'] });
+  assert.deepEqual(state.titleKeywords, ['Ａbc']);
+  assert.ok(SF.findCommentKeyword(state.titleKeywords, '前缀ABC后缀'));
+  SF.removeCommentKeyword(state, 'abc', 'titleKeywords');
+  assert.deepEqual(state.titleKeywords, []);
+  assert.deepEqual(state.commentKeywords, ['abc']);
+  SF.addCommentKeyword(state, '剧透', 'titleKeywords');
+  assert.deepEqual(SF.normalizeState(state).titleKeywords, ['剧透']);
+  SF.recordBlockedCount(state, 2, Date.now(), { byReason: { title: 2 } });
+  assert.equal(SF.normalizeState(state).stats.byReason.title, 2);
+  assert.equal(state.stats.commentBlocked, 0);
+});
+
+test('rule order prioritizes enabled groups then video counts', () => {
+  const state = SF.normalizeState({
+    titleKeywords: ['剧透'], commentKeywords: ['test'], comboEnabled: false,
+    stats: { byReason: { title: 8, views: 3, combo: 50 }, commentBlocked: 90 }
+  });
+  assert.deepEqual(SF.ruleOrder(state), ['title', 'views', 'comment', 'combo', 'type']);
+  state.titleEnabled = false;
+  assert.deepEqual(SF.ruleOrder(state), ['views', 'comment', 'combo', 'title', 'type']);
+  state.enabled = false;
+  assert.equal(SF.ruleOrder(state)[0], 'comment');
+});
+
+test('enabled empty title and comment lists precede disabled views with past blocks', () => {
+  const state = SF.normalizeState({
+    minViewsEnabled: false, comboEnabled: false,
+    stats: { byReason: { views: 100 } }
+  });
+  assert.deepEqual(state.titleKeywords, []);
+  assert.deepEqual(SF.ruleOrder(state).slice(0, 3), ['title', 'comment', 'views']);
+  state.comboEnabled = true;
+  state.comboTopPercent = 100;
+  assert.deepEqual(SF.ruleOrder(state).slice(0, 4), ['combo', 'title', 'comment', 'views']);
+});
+
+test('latest real edit wins within enabled video rules and survives storage', () => {
+  let state = SF.normalizeState({
+    blockedTags: ['广告'], stats: { byReason: { views: 500, title: 2 } }
+  });
+  SF.editRule(state, 'title', draft => draft.titleKeywords.push('剧透'));
+  SF.editRule(state, 'type', draft => { draft.blockAllLive = true; });
+  SF.editRule(state, 'views', draft => { draft.minViews = state.minViews; });
+  SF.editRule(state, 'comment', draft => draft.commentKeywords.push('广告'));
+  SF.recordBlockedCount(state, 1, Date.now(), { byReason: { views: 1 } });
+  state = SF.normalizeState(JSON.parse(JSON.stringify(state)));
+  assert.deepEqual(SF.ruleOrder(state), ['type', 'title', 'views', 'comment', 'combo']);
+  SF.editRule(state, 'title', draft => draft.titleKeywords.pop());
+  assert.equal(SF.ruleOrder(state)[0], 'title');
+  SF.editRule(state, 'title', draft => { draft.titleEnabled = false; });
+  assert.deepEqual(SF.ruleOrder(state), ['type', 'views', 'comment', 'title', 'combo']);
+  SF.editRule(state, 'title', draft => { draft.titleEnabled = true; });
+  assert.equal(SF.ruleOrder(state)[0], 'title');
+  assert.equal(state.recentRules.filter(key => key === 'title').length, 1);
 });

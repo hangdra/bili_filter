@@ -1,7 +1,8 @@
 /* global BiliFilter */
 'use strict';
 
-importScripts('shared.js');
+if (typeof importScripts === 'function') importScripts('shared.js', 'sample-db.js');
+const DB = self.SampleDB;
 
 const SF = self.BiliFilter;
 const STORAGE_KEY = SF.STORAGE_KEY;
@@ -43,69 +44,62 @@ async function readState(now) {
   return state;
 }
 
-async function readSampleStore(now, retentionDays) {
-  const result = await chrome.storage.local.get(VIDEO_SAMPLES_KEY);
-  return SF.normalizeSampleStore(result[VIDEO_SAMPLES_KEY], now, retentionDays);
+let initialized = false;
+let pendingSamples = 0;
+const REFRESH_MS = 5 * 60000;
+const PROFILE_REVISION_KEY = 'biliComputedHistoryRevision';
+
+async function ensureHistory(state, now) {
+  if (initialized) return;
+  const old = await chrome.storage.local.get(VIDEO_SAMPLES_KEY);
+  await DB.migrate(old[VIDEO_SAMPLES_KEY], now, state.retentionDays);
+  if (old[VIDEO_SAMPLES_KEY] !== undefined) await chrome.storage.local.remove(VIDEO_SAMPLES_KEY);
+  initialized = true;
 }
 
-async function writeState(state, sampleStore, now) {
+async function writeState(state, revision, now) {
   const normalized = SF.normalizeState(state, now);
   const payload = {
     [STORAGE_KEY]: normalized,
     [COMMENT_KEYWORDS_KEY]: normalized.commentKeywords
   };
-  if (sampleStore !== undefined) {
-    payload[VIDEO_SAMPLES_KEY] = SF.normalizeSampleStore(
-      sampleStore,
-      now,
-      normalized.retentionDays
-    );
+  if (revision !== undefined) {
+    payload[SF.HISTORY_REVISION_KEY] = revision;
+    payload[PROFILE_REVISION_KEY] = revision;
   }
   await chrome.storage.local.set(payload);
   return normalized;
 }
 
-async function ensureInitialized() {
-  const now = Date.now();
-  const state = await readState(now);
-  const result = await chrome.storage.local.get(VIDEO_SAMPLES_KEY);
-  const sampleStore = SF.normalizeSampleStore(
-    result[VIDEO_SAMPLES_KEY],
-    now,
-    state.retentionDays
-  );
+async function recompute(state, now) {
+  const store = await DB.read(now, state.comboWindowDays, 'scores');
   state.comboProfile = SF.computeComboProfile(
-    sampleStore,
-    state.comboWindowDays,
-    state.comboTopPercent,
-    now,
-    state.comboFormula,
-    state.retentionDays,
-    state.comboMinSamples
+    store, state.comboWindowDays, state.comboTopPercent, now,
+    state.comboFormula, state.retentionDays, state.comboMinSamples
   );
-  await chrome.storage.local.set({
-    [STORAGE_KEY]: state,
-    [VIDEO_SAMPLES_KEY]: sampleStore,
-    [COMMENT_KEYWORDS_KEY]: state.commentKeywords
-  });
+  const saved = await writeState(state, store.info.revision, now);
+  pendingSamples = 0;
+  return saved;
 }
 
-async function cleanupExpiredData(now) {
-  const timestamp = Number.isFinite(Number(now)) && Number(now) > 0 ? Number(now) : Date.now();
-  return enqueue(async () => {
-    const state = await readState(timestamp);
-    const sampleStore = await readSampleStore(timestamp, state.retentionDays);
-    state.comboProfile = SF.computeComboProfile(
-      sampleStore,
-      state.comboWindowDays,
-      state.comboTopPercent,
-      timestamp,
-      state.comboFormula,
-      state.retentionDays,
-      state.comboMinSamples
-    );
-    return writeState(state, sampleStore, timestamp);
-  });
+async function refreshComboProfile(options = {}) {
+  const now = Date.now();
+  const state = await readState(now);
+  await ensureHistory(state, now);
+  const { info } = await DB.update({ ...options, now, retention: state.retentionDays });
+  if (options.useCache && SF.localDateKey(state.comboProfile.computedAt) === SF.localDateKey(now)) {
+    const stored = await chrome.storage.local.get(PROFILE_REVISION_KEY);
+    if (stored[PROFILE_REVISION_KEY] === info.revision) return state;
+  }
+  return recompute(state, now);
+}
+
+function ensureInitialized() {
+  return refreshComboProfile();
+}
+
+function cleanupExpiredData() {
+  return enqueue(ensureInitialized);
 }
 
 function mutate(mutator) {
@@ -117,79 +111,38 @@ function mutate(mutator) {
   });
 }
 
+function mutateRule(key, mutator) {
+  return mutate(state => SF.editRule(state, key, mutator));
+}
+
 function mutateWithComboProfile(mutator) {
   return enqueue(async () => {
     const now = Date.now();
     const state = await readState(now);
-    const sampleStore = await readSampleStore(now, state.retentionDays);
-    const result = mutator(state);
-    state.comboProfile = SF.computeComboProfile(
-      sampleStore,
-      state.comboWindowDays,
-      state.comboTopPercent,
-      now,
-      state.comboFormula,
-      state.retentionDays,
-      state.comboMinSamples
-    );
-    const normalized = await writeState(state, undefined, now);
+    await ensureHistory(state, now);
+    const result = SF.editRule(state, 'combo', mutator);
+    const normalized = await recompute(state, now);
     return { state: normalized, result };
   });
 }
 
-async function refreshComboProfile() {
+async function appendSamplesAndRefresh(samples, seenAt, importing = false, last = true) {
   const now = Date.now();
-  const state = await readState(now);
-  const sampleStore = await readSampleStore(now, state.retentionDays);
-  const previous = state.comboProfile;
-  const next = SF.computeComboProfile(
-    sampleStore,
-    state.comboWindowDays,
-    state.comboTopPercent,
-    now,
-    state.comboFormula,
-    state.retentionDays,
-    state.comboMinSamples
-  );
-  const unchanged = previous.formulaVersion === next.formulaVersion
-    && previous.sampleCount === next.sampleCount
-    && previous.minSamples === next.minSamples
-    && previous.threshold === next.threshold
-    && previous.ready === next.ready
-    && previous.windowDays === next.windowDays
-    && previous.windowStart === next.windowStart;
-  if (unchanged) return SF.normalizeState(state, now);
-  state.comboProfile = next;
-  return writeState(state, undefined, now);
-}
-
-async function appendSamplesAndRefresh(samples, seenAt) {
-  const now = Date.now();
-  const state = await readState(now);
-  const sampleStore = await readSampleStore(now, state.retentionDays);
-  const result = SF.addVideoSamplesWithResult(
-    sampleStore,
-    samples,
-    seenAt,
-    now,
-    state.retentionDays
-  );
-  const normalizedStore = SF.normalizeSampleStore(sampleStore, now, state.retentionDays);
-  state.comboProfile = SF.computeComboProfile(
-    normalizedStore,
-    state.comboWindowDays,
-    state.comboTopPercent,
-    now,
-    state.comboFormula,
-    state.retentionDays,
-    state.comboMinSamples
-  );
-  const normalized = await writeState(state, normalizedStore, now);
-  return {
-    accepted: result.accepted,
-    duplicates: result.duplicates,
-    state: normalized
-  };
+  let state = await readState(now);
+  const waking = !initialized;
+  await ensureHistory(state, now);
+  const result = await DB.update({ samples, seenAt, now, retention: state.retentionDays });
+  pendingSamples += result.accepted;
+  const profile = state.comboProfile;
+  const due = waking || result.removed || pendingSamples >= 500 ||
+    now - profile.computedAt >= REFRESH_MS ||
+    (!profile.ready && profile.sampleCount + pendingSamples >= state.comboMinSamples);
+  if (importing ? last : due) {
+    state = await recompute(state, now);
+  } else if (!importing && result.accepted) {
+    await chrome.storage.local.set({ [SF.HISTORY_REVISION_KEY]: result.info.revision });
+  }
+  return { accepted: result.accepted, duplicates: result.duplicates, state };
 }
 
 function isBilibiliTab(sender) {
@@ -226,38 +179,20 @@ async function handleMessage(message, sender) {
 
   switch (message.type) {
     case 'getState': {
-      const state = await enqueue(refreshComboProfile);
+      const state = await enqueue(() => refreshComboProfile({ useCache: true }));
       return { ok: true, state };
     }
 
-    case 'prepareVideoSampleExport': {
+    case 'prepareVideoSampleExport':
+    case 'clearVideoSamples':
+    case 'setSampleLimit': {
       if (!isExtensionPage(sender)) throw new Error('来源页面无效');
-      const now = Date.now();
-      const state = await enqueue(async () => {
-        const current = await readState(now);
-        const sampleStore = await readSampleStore(now, current.retentionDays);
-        return writeState(current, sampleStore, now);
-      });
-      return { ok: true, state };
-    }
-
-    case 'clearVideoSamples': {
-      if (!isExtensionPage(sender)) throw new Error('来源页面无效');
-      const now = Date.now();
-      const state = await enqueue(async () => {
-        const current = await readState(now);
-        const emptyStore = SF.normalizeSampleStore(null, now, current.retentionDays);
-        current.comboProfile = SF.computeComboProfile(
-          emptyStore,
-          current.comboWindowDays,
-          current.comboTopPercent,
-          now,
-          current.comboFormula,
-          current.retentionDays,
-          current.comboMinSamples
-        );
-        return writeState(current, emptyStore, now);
-      });
+      const options = { clear: message.type === 'clearVideoSamples', useCache: message.type === 'prepareVideoSampleExport' };
+      if (message.type === 'setSampleLimit') {
+        if (!Number.isSafeInteger(message.limit) || message.limit < 0) throw new Error('无效的样本上限');
+        options.limit = message.limit;
+      }
+      const state = await enqueue(() => refreshComboProfile(options));
       return { ok: true, state };
     }
 
@@ -274,19 +209,13 @@ async function handleMessage(message, sender) {
       const now = Date.now();
       const { state } = await enqueue(async () => {
         const current = await readState(now);
-        current.retentionDays = SF.clampRetentionDays(value);
+        SF.editRule(current, 'combo', draft => {
+          draft.retentionDays = SF.clampRetentionDays(value);
+        });
         const normalizedCurrent = SF.normalizeState(current, now);
-        const sampleStore = await readSampleStore(now, normalizedCurrent.retentionDays);
-        normalizedCurrent.comboProfile = SF.computeComboProfile(
-          sampleStore,
-          normalizedCurrent.comboWindowDays,
-          normalizedCurrent.comboTopPercent,
-          now,
-          normalizedCurrent.comboFormula,
-          normalizedCurrent.retentionDays,
-          normalizedCurrent.comboMinSamples
-        );
-        const normalized = await writeState(normalizedCurrent, sampleStore, now);
+        await ensureHistory(current, now);
+        await DB.update({ now, retention: normalizedCurrent.retentionDays });
+        const normalized = await recompute(normalizedCurrent, now);
         return { state: normalized };
       });
       return { ok: true, state };
@@ -300,9 +229,31 @@ async function handleMessage(message, sender) {
       return { ok: true, state };
     }
 
+    case 'setTitleEnabled':
+    case 'addTitleKeyword':
+    case 'removeTitleKeyword':
+    case 'clearTitleKeywords': {
+      if (!isExtensionPage(sender)) throw new Error('来源页面无效');
+      const { state } = await mutateRule('title', (draft) => {
+        if (message.type === 'setTitleEnabled') {
+          if (typeof message.enabled !== 'boolean') throw new Error('开关状态无效');
+          draft.titleEnabled = message.enabled;
+        } else if (message.type === 'addTitleKeyword') {
+          const result = SF.addCommentKeyword(draft, message.keyword, 'titleKeywords');
+          if (!result.added) throw new Error(result.reason === 'duplicate' ? '该关键词已添加' :
+            result.reason === 'limit' ? '标题关键词已达上限' : '请输入有效的标题关键词');
+        } else if (message.type === 'removeTitleKeyword') {
+          SF.removeCommentKeyword(draft, message.keyword, 'titleKeywords');
+        } else {
+          draft.titleKeywords = [];
+        }
+      });
+      return { ok: true, state };
+    }
+
     case 'setCommentEnabled': {
       if (typeof message.enabled !== 'boolean') throw new Error('评论屏蔽状态无效');
-      const { state } = await mutate((draft) => {
+      const { state } = await mutateRule('comment', (draft) => {
         draft.commentEnabled = message.enabled;
       });
       return { ok: true, state };
@@ -310,7 +261,7 @@ async function handleMessage(message, sender) {
 
     case 'setCommentSubEnabled': {
       if (typeof message.enabled !== 'boolean') throw new Error('次级屏蔽状态无效');
-      const { state } = await mutate((draft) => {
+      const { state } = await mutateRule('comment', (draft) => {
         draft.commentSubEnabled = message.enabled;
       });
       return { ok: true, state };
@@ -318,7 +269,7 @@ async function handleMessage(message, sender) {
 
     case 'setMinViewsEnabled': {
       if (typeof message.enabled !== 'boolean') throw new Error('播放量规则状态无效');
-      const { state } = await mutate((draft) => {
+      const { state } = await mutateRule('views', (draft) => {
         draft.minViewsEnabled = message.enabled;
       });
       return { ok: true, state };
@@ -326,7 +277,7 @@ async function handleMessage(message, sender) {
 
     case 'setBlockAllLive': {
       if (typeof message.enabled !== 'boolean') throw new Error('直播屏蔽状态无效');
-      const { state } = await mutate((draft) => {
+      const { state } = await mutateRule('type', (draft) => {
         draft.blockAllLive = message.enabled;
       });
       return { ok: true, state };
@@ -337,7 +288,7 @@ async function handleMessage(message, sender) {
       if (!Number.isFinite(value) || value < 1 || value > SF.MAX_VIEWS) {
         throw new Error('播放量阈值无效');
       }
-      const { state } = await mutate((draft) => {
+      const { state } = await mutateRule('views', (draft) => {
         draft.minViews = Math.round(value);
       });
       return { ok: true, state };
@@ -404,7 +355,7 @@ async function handleMessage(message, sender) {
     case 'addBlockedTag': {
       const tag = SF.cleanTag(message.tag);
       if (!SF.isPlausibleTypeLabel(tag)) throw new Error('类型名称无效');
-      const { state, result } = await mutate((draft) => SF.addBlockedTag(draft, tag));
+      const { state, result } = await mutateRule('type', (draft) => SF.addBlockedTag(draft, tag));
       if (!result.added) {
         const messages = {
           duplicate: '该类型已在屏蔽栏中',
@@ -418,19 +369,19 @@ async function handleMessage(message, sender) {
     }
 
     case 'removeBlockedTag': {
-      const { state, result } = await mutate((draft) => SF.removeBlockedTag(draft, message.tag));
+      const { state, result } = await mutateRule('type', (draft) => SF.removeBlockedTag(draft, message.tag));
       return { ok: true, state, removed: result };
     }
 
     case 'clearLiveBlocking': {
-      const { state, result } = await mutate((draft) => SF.clearLiveBlocking(draft));
+      const { state, result } = await mutateRule('type', (draft) => SF.clearLiveBlocking(draft));
       return { ok: true, state, removed: result };
     }
 
     case 'addCommentKeyword': {
       const keyword = SF.cleanCommentKeyword(message.keyword);
       if (!keyword) throw new Error('关键词或表情无效');
-      const { state, result } = await mutate((draft) => SF.addCommentKeyword(draft, keyword));
+      const { state, result } = await mutateRule('comment', (draft) => SF.addCommentKeyword(draft, keyword));
       if (!result.added) {
         const messages = {
           duplicate: '该关键词或表情已在屏蔽栏中',
@@ -443,12 +394,12 @@ async function handleMessage(message, sender) {
     }
 
     case 'removeCommentKeyword': {
-      const { state, result } = await mutate((draft) => SF.removeCommentKeyword(draft, message.keyword));
+      const { state, result } = await mutateRule('comment', (draft) => SF.removeCommentKeyword(draft, message.keyword));
       return { ok: true, state, removed: result };
     }
 
     case 'clearCommentKeywords': {
-      const { state } = await mutate((draft) => {
+      const { state } = await mutateRule('comment', (draft) => {
         draft.commentKeywords = [];
       });
       return { ok: true, state };
@@ -515,7 +466,7 @@ async function handleMessage(message, sender) {
       if (!Number.isFinite(seenNumber) || seenNumber <= 0) throw new Error('导出时间无效');
       const samples = message.samples.slice(0, SF.MAX_VIDEO_SAMPLES_PER_MESSAGE);
       const { accepted, duplicates, state } = await enqueue(
-        () => appendSamplesAndRefresh(samples, Math.floor(seenNumber))
+        () => appendSamplesAndRefresh(samples, Math.floor(seenNumber), true, !message.more)
       );
       return { ok: true, added: accepted, duplicates, state };
     }
@@ -529,7 +480,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   handleMessage(message, sender)
     .then((response) => sendResponse(response))
     .catch((error) => {
-      sendResponse({ ok: false, error: error && error.message ? error.message : String(error) });
+      const reason = error?.name === 'QuotaExceededError'
+        ? '本地存储空间不足，请先导出备份并释放空间'
+        : error?.message || String(error);
+      sendResponse({ ok: false, error: reason });
     });
   return true;
 });
@@ -537,6 +491,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 function ensureDailyCleanupAlarm() {
   if (!chrome.alarms || typeof chrome.alarms.create !== 'function') return;
   try {
+    chrome.alarms.get('biliHistoryRefresh', alarm => {
+      if (!chrome.runtime.lastError && !alarm) chrome.alarms.create('biliHistoryRefresh', { periodInMinutes: 5 });
+    });
     chrome.alarms.get(DAILY_CLEANUP_ALARM, (alarm) => {
       if (chrome.runtime.lastError) return;
       if (!alarm) {
@@ -554,15 +511,19 @@ chrome.runtime.onInstalled.addListener(() => {
   ensureDailyCleanupAlarm();
 });
 
-chrome.runtime.onStartup.addListener(() => {
+chrome.runtime.onStartup?.addListener(() => {
   enqueue(ensureInitialized).catch((error) => console.error('B站过滤器初始化失败', error));
   ensureDailyCleanupAlarm();
 });
 
 if (chrome.alarms && chrome.alarms.onAlarm) {
   chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm && alarm.name === 'biliHistoryRefresh') {
+      enqueue(() => refreshComboProfile({ useCache: true })).catch(console.error);
+      return;
+    }
     if (!alarm || alarm.name !== DAILY_CLEANUP_ALARM) return;
-    cleanupExpiredData(Date.now()).catch((error) => {
+    cleanupExpiredData().catch((error) => {
       console.error('B站过滤器定时清理失败', error);
     });
   });

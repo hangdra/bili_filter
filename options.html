@@ -62,6 +62,7 @@
         <span class="reason-chip reason-chip--combo">组合屏蔽 <strong id="reasonCombo">0</strong></span>
         <span class="reason-chip reason-chip--type">类型屏蔽 <strong id="reasonType">0</strong></span>
         <span class="reason-chip reason-chip--views">播放量屏蔽 <strong id="reasonViews">0</strong></span>
+        <span class="reason-chip reason-chip--type">视频标题屏蔽 <strong id="reasonTitle">0</strong></span>
         <span class="reason-chip reason-chip--other" id="reasonOtherChip" hidden>未分类 <strong id="reasonOther">0</strong></span>
       </div>
       <div class="stats-tag-detail" id="statsTagDetail" hidden>
@@ -218,13 +219,23 @@
             <span class="sample-progress-fill" id="comboSampleBar"></span>
           </div>
           <p class="sample-hint" id="comboSampleHint">无论组合屏蔽是否开启，浏览 B 站时都会自动记录带发布时间和播放量的视频；达到设置的启用门槛后才启用组合屏蔽。</p>
+          <p class="data-hint" id="historyStatus" role="status">正在读取本地历史…</p>
+          <div class="retention-row">
+            <label class="field-label" for="sampleLimit">记录上限</label>
+            <div class="retention-input-wrap">
+              <input id="sampleLimit" type="number" min="0" step="1" inputmode="numeric" placeholder="0">
+              <span class="input-suffix" aria-hidden="true">条</span>
+            </div>
+            <button type="button" class="data-button" id="saveSampleLimit" disabled>保存上限</button>
+            <span class="retention-hint">0 表示不限条数。超过上限时先删除日期最早的记录，保留天数仍然生效。</span>
+          </div>
           <div class="data-actions">
             <button type="button" class="data-button" id="comboExport">导出 CSV</button>
             <button type="button" class="data-button" id="comboImport">导入 CSV</button>
             <button type="button" class="data-button data-button--danger" id="comboClear">清空历史数据</button>
             <input type="file" id="comboImportFile" accept=".csv,text/csv" hidden>
           </div>
-          <p class="data-hint">导出包含距发布天数、刷到时播放量、刷到视频时间、BV 号、类型、UP 主名称、视频标题和北京时间导出时间；类型列记录卡片上的类型屏蔽标签（多个用 | 分隔），没有其他类型标签的视频记为「视频」；历史样本缺少刷到时间时统一记为导出时的时间，缺少 BV 号、类型、UP 主名称或视频标题时留空（升级前已有的历史样本标题为空，新记录才会写入标题）。导入会按 BV 号和刷到时间自动去重，再追加到现有历史样本；没有 BV 号的样本按整条内容去重，并按刷到时间归档；清空历史数据会删除全部样本并使组合屏蔽回到样本不足状态。</p>
+          <p class="data-hint">导出包含距发布天数、刷到时播放量、刷到视频时间、BV 号、类型、UP 主名称、视频标题和北京时间导出时间；类型列记录卡片上的类型屏蔽标签（多个用 | 分隔），没有其他类型标签的视频记为「视频」；旧样本缺少刷到时间时统一记为迁移时间，缺少 BV 号、类型、UP 主名称或视频标题时留空（升级前已有的历史样本标题为空，新记录才会写入标题）。导入会按 BV 号和刷到时间自动去重，再追加到现有历史样本；没有 BV 号的样本按整条内容去重，并按刷到时间归档；清空历史数据会删除全部样本并使组合屏蔽回到样本不足状态。</p>
           <div class="retention-row">
             <label class="field-label" for="retentionDaysInput">数据保留</label>
             <div class="retention-input-wrap">
@@ -298,7 +309,7 @@
         </div>
       </section>
 
-      <section class="panel tags-panel" aria-labelledby="tagsTitle">
+      <section class="panel tags-panel" id="tagsPanel" aria-labelledby="tagsTitle">
         <div class="panel-head">
           <div class="panel-title">
             <span class="panel-icon panel-icon--blue" aria-hidden="true">
@@ -375,6 +386,47 @@
             <path d="M12 11v5M12 8h.01"/>
           </svg>
           <span>按完整类型名称匹配，忽略大小写和首尾空格；时长（如 03:42）不会进入类型库，只显示小火箭图标的广告位会记为「广告」。左上角为「直播」的卡片，相关类型统一记为「直播|xxx」（如 直播|主机游戏）；点击这类类型的 + 后，右侧会合并为一个「直播」标签，悬停可展开「全部直播类型」开关和已添加直播类型的勾选框。手动在下方输入框输入「直播」也会加入该标签，并默认打开「全部直播类型」；单独添加「直播|xxx」时该开关默认关闭。「视频」是内置统计类型，不可屏蔽；占比 = 该类型出现次数 ÷ 全部类型出现次数。</span>
+        </div>
+      </section>
+
+      <section class="panel comment-panel" id="titlePanel" aria-labelledby="titleHeading">
+        <div class="panel-head">
+          <div class="panel-title">
+            <span class="panel-icon panel-icon--green" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M20 11.5a8 8 0 0 1-8 8H7l-4 2 1.3-4.2A8 8 0 1 1 20 11.5Z"/>
+                <path d="M8 10.5h8M8 14h5"/>
+              </svg>
+            </span>
+            <div>
+              <h2 id="titleHeading">视频标题屏蔽</h2>
+              <p>标题包含任一关键词时隐藏视频，受视频总开关控制</p>
+            </div>
+          </div>
+
+          <label class="rule-toggle">
+            <span class="rule-toggle-text" id="titleEnabledText">已启用</span>
+            <input type="checkbox" id="titleEnabled" role="switch" aria-label="屏蔽视频标题">
+            <span class="rule-track" aria-hidden="true"><span class="rule-thumb"></span></span>
+          </label>
+        </div>
+
+        <div class="comment-body">
+          <div class="comment-block-head">
+            <div>
+              <h3>屏蔽栏 <span class="count-pill count-pill--pink" id="titleKeywordCount">0</span></h3>
+              <p>忽略大小写和全半角差异，每次添加一个关键词。</p>
+            </div>
+            <button type="button" class="text-button" id="clearTitleKeywords">清空</button>
+          </div>
+
+          <div class="comment-list" id="titleKeywordList"></div>
+
+          <form class="add-form" id="addTitleKeywordForm" novalidate>
+            <input id="titleKeywordInput" type="text" maxlength="100" placeholder="输入标题关键词，如 剧透" autocomplete="off" aria-label="输入要屏蔽的标题关键词">
+            <button type="submit">添加</button>
+          </form>
+          <p class="field-error" id="titleKeywordError" role="alert" hidden></p>
         </div>
       </section>
 
@@ -499,6 +551,7 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
 
   <script src="shared.js"></script>
+  <script src="sample-db.js"></script>
   <script src="options.js"></script>
 </body>
 </html>

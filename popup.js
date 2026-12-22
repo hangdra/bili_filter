@@ -74,11 +74,19 @@
       const shown = blockedDetails.slice(0, 3).join('、');
       const more = blockedDetails.length > 3 ? ' 等 ' + blockedDetails.length + ' 种' : '';
       rules.push({
-        icon: 'tags',
+        icon: 'tags', key: 'type',
         title: '类型过滤',
         detail: shown + more,
         fullDetail: blockedDetails.join('、'),
         active: state.enabled
+      });
+    }
+    if (state.titleKeywords.length) {
+      rules.push({
+        icon: 'tags', key: 'title', title: '视频标题屏蔽',
+        detail: state.titleKeywords.length + ' 个关键词',
+        fullDetail: state.titleKeywords.join('、'),
+        active: state.enabled && state.titleEnabled
       });
     }
     if (state.commentKeywords.length > 0) {
@@ -91,10 +99,13 @@
         active: state.commentEnabled
       });
     }
-    return rules;
+    const order = SF.ruleOrder(state);
+    const position = rule => order.indexOf(rule.key || rule.icon);
+    return rules.sort((a, b) => position(a) - position(b));
   }
 
   function hasActiveHidingRule() {
+    if (state.titleEnabled && state.titleKeywords.length) return true;
     if (state.blockedTags.length > 0) return true;
     if (state.blockAllLive) return true;
     if (state.minViewsEnabled && state.minViews > 0) return true;

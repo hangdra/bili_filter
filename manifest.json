@@ -1,9 +1,9 @@
 {
   "manifest_version": 3,
   "name": "B站过滤器",
-  "version": "1.5.10",
+  "version": "1.6.0",
   "minimum_chrome_version": "99",
-  "description": "按可编辑热度公式、历史样本阈值、播放量和类型标签屏蔽 B 站视频，并可按关键词或表情屏蔽视频下方的评论；支持样本导入导出、屏蔽统计与类型占比。",
+  "description": "按标题关键词、可编辑热度公式、历史样本阈值、播放量和类型标签屏蔽 B 站视频，并可按关键词或表情屏蔽视频下方的评论；支持样本导入导出、屏蔽统计与类型占比。",
   "icons": {
     "16": "icons/icon16.png",
     "32": "icons/icon32.png",
@@ -29,6 +29,7 @@
   },
   "permissions": [
     "storage",
+    "unlimitedStorage",
     "alarms"
   ],
   "content_scripts": [
