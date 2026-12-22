@@ -11,7 +11,7 @@ function harness(pages) {
   const context = {
     BiliFilter: SF, AbortSignal, URLSearchParams,
     location: new URL('https://www.bilibili.com/'),
-    document: { createElement: () => ({ append() {}, remove() { nodes.delete(this); } }) },
+    document: { createElement: () => ({ append() {}, remove() { this.parentNode = null; nodes.delete(this); } }) },
     window: { setTimeout() {} },
     async fetch(url) {
       requests.push(url);
@@ -29,9 +29,16 @@ function harness(pages) {
   })();`, context);
   const entries = [1, 2].map(id => ({
     card: { matches: () => true }, info: video(id),
-    target: { hasAttribute: () => true, after(node) { nodes.add(node); } }
+    target: {
+      isConnected: true,
+      hasAttribute: () => true,
+      getAttribute(key) { return this[key]; },
+      setAttribute(key, value) { this[key] = value; },
+      removeAttribute(key) { delete this[key]; },
+      append(node) { node.parentNode = this; nodes.add(node); }
+    }
   }));
-  return { requests, nodes, async scan(enabled = true) {
+  return { entries, requests, nodes, async scan(enabled = true) {
     context.run(entries, enabled);
     await new Promise(resolve => setImmediate(resolve));
     context.tick();
@@ -61,4 +68,23 @@ test('refill stops after three batches without progress', async () => {
   for (let i = 0; i < 6; i++) await h.scan();
   assert.equal(h.requests.length, 3);
   assert.equal(h.nodes.size, 0);
+});
+
+test('home preserves grid slots and reuses the same videos across toggles', async () => {
+  const h = harness([[video(3), video(4)]]);
+  const slots = h.entries.map(entry => entry.target);
+  const modes = () => slots.map(slot => slot.getAttribute('data-bili-filter-home'));
+  await h.scan();
+  assert.deepEqual(modes(), ['pending', 'pending']);
+  await h.scan();
+  const original = [...h.nodes];
+  assert.deepEqual(modes(), ['filled', 'filled']);
+  original.forEach((node, i) => assert.equal(node.parentNode, slots[i]));
+  await h.scan(false);
+  assert.deepEqual(modes(), [undefined, undefined]);
+  assert.equal(h.nodes.size, 0);
+  await h.scan();
+  assert.equal(h.requests.length, 1);
+  assert.equal(h.nodes.size, 2);
+  original.forEach(node => assert.ok(h.nodes.has(node)));
 });

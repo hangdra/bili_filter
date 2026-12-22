@@ -1,5 +1,6 @@
 /* Applied only to elements marked by content.js. */
-[data-bili-filter-hidden] {
+[data-bili-filter-hidden]:not([data-bili-filter-home]),
+[data-bili-filter-hidden][data-bili-filter-home="filled"] > :not(.bili-filter-home) {
   display: none !important;
 }
 
@@ -46,3 +47,16 @@
   align-self: start;
 }
 .bili-filter-related strong { margin-top: 0; font-size: 14px; }
+
+/* Preserve the native grid item's margins and responsive display rules. */
+[data-bili-filter-hidden][data-bili-filter-home="pending"] {
+  visibility: hidden !important;
+}
+.bili-filter-home {
+  margin: 0;
+}
+.bili-filter-home small {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}

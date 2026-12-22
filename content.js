@@ -563,7 +563,7 @@
       }
     }
     // Video links often carry the full, untruncated title in a title attribute.
-    for (const link of card.querySelectorAll('a[href*="/video/"][title]')) {
+    for (const link of card.querySelectorAll('a[href*="/video/"][title]:not(.bili-filter-replacement)')) {
       const text = cleanText(link.getAttribute('title'));
       if (text) return text;
     }
@@ -592,7 +592,7 @@
         if (bvid) return bvid;
       }
     }
-    for (const link of card.querySelectorAll('a[href*="/video/"]')) {
+    for (const link of card.querySelectorAll('a[href*="/video/"]:not(.bili-filter-replacement)')) {
       const bvid = SF.parseBvid(link.getAttribute('href') || '');
       if (bvid) return bvid;
     }
@@ -1165,14 +1165,37 @@
     return link;
   }
 
+  // Home uses positional selectors for the two rows beside the carousel.
+  // Keep each grid child in place, including while candidates are loading.
+  const HOME_SLOT = 'data-bili-filter-home';
+  function mountReplacement(slot, node, source) {
+    if (source === 'home') {
+      if (node.parentNode !== slot) slot.append(node);
+    } else if (node.previousElementSibling !== slot) {
+      slot.after(node);
+    }
+  }
+
   function refill(entries, evaluate, now, reset) {
     const source = feedSource();
     const key = location.origin + location.pathname + location.search;
-    if (feed && (feed.key !== key || !state.enabled || !source)) {
+    if (feed && (feed.key !== key || !source)) {
+      for (const slot of feed.homeSlots) slot.removeAttribute(HOME_SLOT);
       for (const { node } of feed.cards.values()) node.remove();
       feed = null;
     }
-    if (!source || !state.enabled) return;
+    if (!source) return;
+    if (!state.enabled) {
+      if (!feed) return;
+      for (const slot of feed.homeSlots) slot.removeAttribute(HOME_SLOT);
+      feed.homeSlots.clear();
+      // Keep assignments and unused candidates for the next toggle.
+      for (const [slot, { node }] of feed.cards) {
+        node.remove();
+        if (!slot.isConnected) feed.cards.delete(slot);
+      }
+      return;
+    }
     const slots = new Set();
     const used = new Set([SF.parseBvid(location.pathname)]);
     const selector = { home: '.bili-video-card,.floor-single-card,.bili-live-card',
@@ -1184,20 +1207,27 @@
     if (!feed && !slots.size) return;
     if (!feed) {
       const page = source === 'search' ? Number(new URLSearchParams(location.search).get('page')) || 1 : 1;
-      feed = { key, source, page, cards: new Map(), pool: [], misses: 0 };
+      feed = { key, source, page, cards: new Map(), homeSlots: new Set(), pool: [], misses: 0 };
     }
     const batch = feed;
     if (reset) batch.misses = 0;
+    if (source === 'home') {
+      for (const slot of batch.homeSlots) {
+        if (!slots.has(slot)) slot.removeAttribute(HOME_SLOT);
+      }
+      batch.homeSlots = new Set(slots);
+    }
     function allowed(info) {
       if (!info || used.has(info.bvid)) return false;
       const sample = evaluate && SF.createVideoSample(info.views, info.publishedAt, now);
       return !getHideReason(info, sample ? evaluate(sample[1], sample[0]) : null);
     }
     for (const [slot, { node, info }] of batch.cards) {
-      if (!slots.has(slot) || node.parentNode !== slot.parentNode || !allowed(info)) {
+      if (!slots.has(slot) || !allowed(info)) {
         node.remove();
         batch.cards.delete(slot);
       } else {
+        mountReplacement(slot, node, source);
         slots.delete(slot);
         used.add(info.bvid);
       }
@@ -1207,7 +1237,7 @@
         const info = batch.pool.shift();
         if (!allowed(info)) continue;
         const node = replacementCard(info, source);
-        slot.after(node);
+        mountReplacement(slot, node, source);
         batch.cards.set(slot, { node, info });
         slots.delete(slot);
         used.add(info.bvid);
@@ -1216,7 +1246,13 @@
       }
       if (!batch.pool.length) break;
     }
-    if (!slots.size || batch.busy || batch.done || batch.misses >= 3 || document.hidden) return;
+    const exhausted = batch.done || batch.misses >= 3;
+    for (const slot of batch.homeSlots) {
+      const mode = slots.has(slot) ? (exhausted ? '' : 'pending') : 'filled';
+      if (!mode) slot.removeAttribute(HOME_SLOT);
+      else if (slot.getAttribute(HOME_SLOT) !== mode) slot.setAttribute(HOME_SLOT, mode);
+    }
+    if (!slots.size || batch.busy || exhausted || document.hidden) return;
     batch.busy = true;
     fetchCandidates(batch).then(items => {
       if (feed !== batch) return;
