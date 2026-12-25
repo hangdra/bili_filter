@@ -518,8 +518,16 @@
                 <path d="M8 3v3a2 2 0 0 1-2 2H3M16 3v3a2 2 0 0 0 2 2h3M21 16h-3a2 2 0 0 0-2 2v3M3 16h3a2 2 0 0 1 2 2v3"/>
               </svg>
             </button>
+            <label class="observe-point-action" for="comboObservePointAction">
+              <span>单击数据点</span>
+              <select id="comboObservePointAction" aria-label="单击数据点后的操作">
+                <option value="open">打开视频</option>
+                <option value="copy">复制 BV 号</option>
+                <option value="none" selected>什么都不做</option>
+              </select>
+            </label>
           </div>
-          <p class="observe-subtitle">拖动旋转 · 滚轮缩放 · 悬停查看 · 单击点复制 BV 号</p>
+          <p class="observe-subtitle">拖动旋转 · 滚轮缩放 · 悬停查看 · 单击点执行所选操作</p>
         </div>
         <button type="button" class="observe-close" id="comboObserveClose" aria-label="关闭观察数据">×</button>
       </header>
@@ -547,10 +555,10 @@
           </div>
           <label class="observe-check"><input type="checkbox" id="comboObserveLog" checked> 对数坐标</label>
           <label class="observe-check"><input type="checkbox" id="comboObserveSpin"> 自动旋转</label>
-          <span class="observe-controls-hint">拖动画布旋转 · 滚轮缩放 · 悬停查看 · 单击点复制 BV 号</span>
+          <span class="observe-controls-hint">拖动画布旋转 · 滚轮缩放 · 悬停查看 · 单击点执行所选操作</span>
         </div>
         <p class="observe-copy-status" id="comboObserveCopyStatus" role="status" aria-live="polite"></p>
-        <p class="observe-note" id="comboObserveNote">图中包含本地保存的全部有效样本，每个 CSV 点都会绘制。颜色只按当前组合屏蔽阈值判断，不代表类型屏蔽或播放量过滤的结果。拖动旋转，滚轮或 ± 缩放；鼠标移到点上可查看距发布天数、刷到时播放量、视频标题（有记录时显示）、导出时间、刷到视频时间、BV 号、类型和 UP 主名称；单击坐标点可复制它的 BV 号。</p>
+        <p class="observe-note" id="comboObserveNote">图中包含本地保存的全部有效样本，每个 CSV 点都会绘制。颜色只按当前组合屏蔽阈值判断，不代表类型屏蔽或播放量过滤的结果。拖动旋转，滚轮或 ± 缩放；鼠标移到点上可查看距发布天数、刷到时播放量、视频标题（有记录时显示）、导出时间、刷到视频时间、BV 号、类型和 UP 主名称；单击坐标点按「单击数据点」下拉框执行：打开视频（先弹窗确认）、复制 BV 号或什么都不做（默认）。</p>
       </div>
     </section>
   </div>

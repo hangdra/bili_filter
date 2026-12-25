@@ -6,6 +6,7 @@
   const byId = (id) => document.getElementById(id);
   const REFERENCE_BACKTEST_CACHE_KEY = 'biliFilterReferenceBacktestCache';
   const REFERENCE_BACKTEST_INTERVAL_MS = 24 * 60 * 60 * 1000;
+  const OBSERVE_POINT_ACTION_KEY = 'biliFilterObservePointAction';
 
   const els = {
     masterStatus: byId('masterStatus'),
@@ -55,6 +56,7 @@
     comboObserveModal: byId('comboObserveModal'),
     comboObserveClose: byId('comboObserveClose'),
     comboObserveFullscreen: byId('comboObserveFullscreen'),
+    comboObservePointAction: byId('comboObservePointAction'),
     comboObserveSummary: byId('comboObserveSummary'),
     comboObservePercent: byId('comboObservePercent'),
     comboObservePercentValue: byId('comboObservePercentValue'),
@@ -174,6 +176,7 @@
   const OBSERVE_KEEP_COLOR = 'rgba(31, 158, 119, 0.72)';
   const OBSERVE_DROP_COLOR = 'rgba(233, 120, 79, 0.72)';
   const OBSERVE_NEUTRAL_COLOR = 'rgba(126, 139, 156, 0.66)';
+  const OBSERVE_POINT_ACTIONS = ['open', 'copy', 'none'];
   const observe = {
     open: false,
     points: [],
@@ -194,6 +197,7 @@
     percentDraft: SF.DEFAULT_COMBO_TOP_PERCENT,
     initialTopPercent: SF.DEFAULT_COMBO_TOP_PERCENT,
     closeBusy: false,
+    pointAction: 'none',
     yaw: OBSERVE_DEFAULT_YAW,
     pitch: OBSERVE_DEFAULT_PITCH,
     zoom: OBSERVE_DEFAULT_ZOOM,
@@ -1778,6 +1782,18 @@
     }, 2000);
   }
 
+  function normalizeObservationPointAction(value) {
+    return OBSERVE_POINT_ACTIONS.includes(value) ? value : 'none';
+  }
+
+  function setObservationPointAction(value, persist) {
+    observe.pointAction = normalizeObservationPointAction(value);
+    if (els.comboObservePointAction) els.comboObservePointAction.value = observe.pointAction;
+    if (persist) {
+      chrome.storage.local.set({ [OBSERVE_POINT_ACTION_KEY]: observe.pointAction }).catch(() => {});
+    }
+  }
+
   function copyObservationTextFallback(text) {
     const textarea = document.createElement('textarea');
     textarea.value = text;
@@ -1818,6 +1834,30 @@
       showObservationCopyStatus('已复制 BV 号：' + point.bvid);
     } else {
       showObservationCopyStatus('复制失败，请检查剪贴板权限后重试', true);
+    }
+  }
+
+  function openObservationVideo(index) {
+    const point = observe.points[index];
+    if (!point) return;
+    if (!point.bvid) {
+      showObservationCopyStatus('这个点没有记录 BV 号，无法打开视频', true);
+      return;
+    }
+    const confirmed = window.confirm(
+      '打开视频吗？\n\n' + (point.title || point.bvid) + '\nBV 号：' + point.bvid
+    );
+    if (!confirmed) return;
+    window.open('https://www.bilibili.com/video/' + point.bvid + '/', '_blank', 'noopener');
+  }
+
+  function activateObservationPoint(index) {
+    const point = observe.points[index];
+    if (!point) return;
+    if (observe.pointAction === 'open') {
+      openObservationVideo(index);
+    } else if (observe.pointAction === 'copy') {
+      copyObservationBvid(index);
     }
   }
 
@@ -1884,14 +1924,13 @@
     const confirmed = window.confirm(
       '保留历史热度前将从 ' + from + '% 改为 ' + to + '%。\n\n'
       + '确定：应用改动并关闭观察数据\n'
-      + '取消：不保存改动，继续留在观察数据'
+      + '取消：不保存改动，直接关闭观察数据'
     );
     if (!confirmed) {
       observe.percentDraft = from;
       observe.initialTopPercent = from;
-      syncObservationPercentControl();
-      refreshObservationData(observe.observedAt);
-      showObservationCopyStatus('已取消改动，保留历史热度前仍为 ' + from + '%');
+      forceCloseObservationModal();
+      showToast('已放弃改动，保留历史热度前仍为 ' + from + '%');
       return;
     }
     observe.closeBusy = true;
@@ -1914,6 +1953,9 @@
     els.comboObserveData.addEventListener('click', openObservationModal);
     els.comboObserveClose.addEventListener('click', requestCloseObservationModal);
     els.comboObserveFullscreen.addEventListener('click', toggleObservationFullscreen);
+    els.comboObservePointAction.addEventListener('change', () => {
+      setObservationPointAction(els.comboObservePointAction.value, true);
+    });
     els.comboObserveModal.addEventListener('click', (event) => {
       if (event.target && event.target.closest && event.target.closest('[data-observe-close]')) {
         requestCloseObservationModal();
@@ -2029,7 +2071,7 @@
       if (wasClick) {
         const at = applyObservationPointerPosition(event);
         updateObservationHover(at.x, at.y);
-        if (observe.hoverIndex >= 0) copyObservationBvid(observe.hoverIndex);
+        if (observe.hoverIndex >= 0) activateObservationPoint(observe.hoverIndex);
       }
     };
     canvas.addEventListener('pointerup', (event) => endDrag(event, false));
@@ -3569,6 +3611,9 @@
     const previousWindow = state.comboWindowDays;
     if (changes[SF.STORAGE_KEY]) applyState(changes[SF.STORAGE_KEY].newValue);
     if (changes[SF.HISTORY_REVISION_KEY] || state.comboWindowDays !== previousWindow) loadDailyBrowse();
+    if (changes[OBSERVE_POINT_ACTION_KEY]) {
+      setObservationPointAction(changes[OBSERVE_POINT_ACTION_KEY].newValue);
+    }
     if (changes[REFERENCE_BACKTEST_CACHE_KEY]) {
       referenceBacktestCache = readReferenceBacktestCache(
         changes[REFERENCE_BACKTEST_CACHE_KEY].newValue
@@ -3598,6 +3643,10 @@
       scheduleDailyBrowseRefresh();
     }, Math.max(1000, next.getTime() - now));
   })();
+
+  chrome.storage.local.get(OBSERVE_POINT_ACTION_KEY)
+    .then((result) => setObservationPointAction(result[OBSERVE_POINT_ACTION_KEY]))
+    .catch(() => {});
 
   chrome.runtime.sendMessage({ type: 'getState' })
     .then((response) => {

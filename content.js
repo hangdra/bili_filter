@@ -8,6 +8,7 @@
 
   const STORAGE_KEY = SF.STORAGE_KEY;
   const HIDDEN_ATTR = 'data-bili-filter-hidden';
+  const PLACEHOLDER_ATTR = 'data-bili-filter-placeholder';
   const CARD_SELECTOR = [
     '.bili-video-card',
     '.floor-single-card',
@@ -531,7 +532,7 @@
     }
     // Fallback: the owner link also contains the publish date on some cards.
     const owner = card.querySelector(
-      '.bili-video-card__info--owner, .video-card__info--owner, a[href*="space.bilibili.com"]:not(.bili-filter-owner)'
+      '.bili-video-card__info--owner, .video-card__info--owner, a[href*="space.bilibili.com"]'
     );
     if (!owner) return '';
     let text = cleanText(owner.textContent);
@@ -569,7 +570,7 @@
       }
     }
     // Video links often carry the full, untruncated title in a title attribute.
-    for (const link of card.querySelectorAll('a[href*="/video/"][title]:not(.bili-filter-replacement a)')) {
+    for (const link of card.querySelectorAll('a[href*="/video/"][title]')) {
       const text = cleanText(link.getAttribute('title'));
       if (text) return text;
     }
@@ -598,7 +599,7 @@
         if (bvid) return bvid;
       }
     }
-    for (const link of card.querySelectorAll('a[href*="/video/"]:not(.bili-filter-replacement a)')) {
+    for (const link of card.querySelectorAll('a[href*="/video/"]')) {
       const bvid = SF.parseBvid(link.getAttribute('href') || '');
       if (bvid) return bvid;
     }
@@ -1089,282 +1090,15 @@
     return heatEvaluator;
   }
 
-  // Keep replacement cards separate from the site's Vue components. Each
-  // hidden layout item owns at most one replacement, even across rescans.
-  let feed = null;
-  function feedSource() {
-    const { hostname, pathname, search } = location;
-    if (hostname === 'www.bilibili.com') {
-      if (pathname === '/') return 'home';
-      if (/^\/v\/popular\/all\/?$/.test(pathname)) return 'popular';
-      if (SF.parseBvid(pathname)) return 'related';
-    }
-    if (hostname === 'search.bilibili.com' && /^\/(all|video)\/?$/.test(pathname)
-        && new URLSearchParams(search).get('keyword')) return 'search';
-    return '';
-  }
-
-  async function fetchCandidates(batch) {
-    const page = ++batch.page;
-    let path;
-    if (batch.source === 'home') {
-      path = 'wbi/index/top/feed/rcmd?fresh_type=4&ps=30&fresh_idx=' + page + '&fresh_idx_1h=' + page;
-    } else if (batch.source === 'popular') {
-      path = 'popular?ps=20&pn=' + page;
-    } else if (batch.source === 'related') {
-      path = 'archive/related?bvid=' + SF.parseBvid(location.pathname);
-    } else {
-      const query = new URLSearchParams(location.search);
-      const params = new URLSearchParams({ search_type: 'video', page: String(page) });
-      for (const key of ['keyword', 'order', 'duration', 'tids', 'pubtime_begin_s', 'pubtime_end_s']) {
-        if (query.has(key)) params.set(key, query.get(key));
-      }
-      path = 'search/type?' + params;
-    }
-    const response = await fetch('https://api.bilibili.com/x/web-interface/' + path, {
-      credentials: 'include', signal: AbortSignal.timeout(10000)
-    });
-    if (!response.ok) throw new Error('视频列表请求失败');
-    const { code, data } = await response.json();
-    if (code !== 0 || !data) throw new Error('视频列表不可用');
-    const items = data.item || data.list || data.result || data;
-    if (!Array.isArray(items) || !items.length || data.no_more || page >= data.numPages ||
-        batch.source === 'related') batch.done = true;
-    return Array.isArray(items) ? items : [];
-  }
-
-  function candidateInfo(item) {
-    if (!item || item.is_ad || item.ad_info || (item.goto && item.goto !== 'av')) return null;
-    const bvid = SF.parseBvid(item.bvid);
-    const titleParts = String(item.title || '').split(/<em\b[^>]*>|<\/em>/gi)
-      .map(part => part.replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
-    const title = titleParts.join('').trim();
-    if (!bvid || !title || !item.pic) return null;
-    return {
-      bvid, title, isVideo: true, live: false,
-      duration: formatReplacementDuration(item.duration),
-      danmaku: SF.parseCount(item.video_review ?? item.stat?.danmaku),
-      views: SF.parseCount(String(item.stat?.view ?? item.play ?? '')),
-      publishedAt: Number(item.pubdate) > 0 && Number(item.pubdate) <= 8640000000000
-        ? Number(item.pubdate) * 1000 : null,
-      types: [item.rcmd_reason?.content, item.badge, item.tname].filter(v => typeof v === 'string' && v),
-      author: item.owner?.name || item.author || '',
-      mid: String(item.owner?.mid ?? item.mid ?? ''),
-      titleParts,
-      pic: String(item.pic).replace(/^(?:http:)?\/\//, 'https://')
-    };
-  }
-
-  function formatReplacementCount(views) {
-    if (!Number.isFinite(views)) return '';
-    if (views >= 1e8) return (views / 1e8).toFixed(1) + '亿';
-    if (views >= 1e4) return Number((views / 1e4).toFixed(1)) + '万';
-    return String(views);
-  }
-
-  function formatReplacementDuration(value) {
-    // Search returns m:ss or h:mm:ss, other feeds return seconds.
-    const raw = String(value ?? '').trim();
-    if (!/^\d+(?::[0-5]?\d){0,2}$/.test(raw)) return '';
-    const seconds = raw.split(':').reduce((total, part) => total * 60 + Number(part), 0);
-    if (!Number.isSafeInteger(seconds) || seconds <= 0) return '';
-    const parts = [Math.floor(seconds / 60) % 60, seconds % 60];
-    if (seconds >= 3600) parts.unshift(Math.floor(seconds / 3600));
-    return parts.map(n => String(n).padStart(2, '0')).join(':');
-  }
-
-  function replacementDate(timestamp, now) {
-    const age = now - timestamp;
-    if (age < 60000) return '刚刚';
-    if (age < 3600000) return Math.floor(age / 60000) + '分钟前';
-    if (age < 86400000) return Math.floor(age / 3600000) + '小时前';
-    const days = Math.floor(age / 86400000);
-    if (days === 1) return '昨天';
-    if (days <= 3) return days + '天前';
-    const [year, month, day] = SF.formatBeijingTime(timestamp).slice(0, 10).split('-');
-    const prefix = year === SF.formatBeijingTime(now).slice(0, 4) ? '' : year + '年';
-    return prefix + Number(month) + '月' + Number(day) + '日';
-  }
-
-  function replacementLink(href) {
-    const link = document.createElement('a');
-    link.href = href;
-    link.target = '_blank';
-    link.rel = 'noopener';
-    return link;
-  }
-
-  function replacementCard(info, source, now) {
-    const card = document.createElement('div');
-    card.className = 'bili-filter-replacement bili-filter-' + source;
-    const videoUrl = 'https://www.bilibili.com/video/' + info.bvid + '/';
-    const cover = document.createElement('img');
-    cover.loading = 'lazy';
-    cover.alt = info.title;
-    cover.src = info.pic;
-    const media = replacementLink(videoUrl);
-    media.title = info.title;
-    media.className = 'bili-filter-cover';
-    media.append(cover);
-    if (Number.isFinite(info.views) || Number.isFinite(info.danmaku) || info.duration) {
-      const stats = document.createElement('span');
-      stats.className = 'bili-filter-stats';
-      for (const [kind, label, count] of [
-        ['views', '播放量', info.views], ['danmaku', '弹幕量', info.danmaku]
-      ]) {
-        if (!Number.isFinite(count)) continue;
-        const item = document.createElement('span');
-        item.className = 'bili-filter-' + kind;
-        item.setAttribute('aria-label', label + ' ' + count);
-        item.textContent = formatReplacementCount(count);
-        stats.append(item);
-      }
-      if (info.duration) {
-        const duration = document.createElement('span');
-        duration.className = 'bili-filter-duration';
-        duration.textContent = info.duration;
-        stats.append(duration);
-      }
-      media.append(stats);
-    }
-    const body = document.createElement('div');
-    const name = replacementLink(videoUrl);
-    name.className = 'bili-filter-title';
-    name.title = info.title;
-    info.titleParts.forEach((part, index) => {
-      if (index % 2 === 0) name.append(part);
-      else {
-        const highlight = document.createElement('em');
-        highlight.textContent = part;
-        name.append(highlight);
-      }
-    });
-    body.append(name);
-    if (info.author || info.publishedAt) {
-      const meta = info.author && /^[1-9]\d*$/.test(info.mid)
-        ? replacementLink('https://space.bilibili.com/' + info.mid)
-        : document.createElement('span');
-      meta.className = 'bili-filter-owner';
-      if (info.author) {
-        const author = document.createElement('span');
-        author.className = 'bili-filter-author';
-        author.textContent = info.author;
-        meta.append(author);
-      }
-      if (info.publishedAt) {
-        const date = document.createElement('time');
-        date.dateTime = new Date(info.publishedAt).toISOString();
-        date.title = SF.formatBeijingTime(info.publishedAt);
-        date.textContent = (info.author ? ' · ' : '') + replacementDate(info.publishedAt, now);
-        meta.append(date);
-      }
-      body.append(meta);
-    }
-    card.append(media, body);
-    return card;
-  }
-
-  // Home uses positional selectors for the two rows beside the carousel.
-  // Keep each grid child in place, including while candidates are loading.
-  const GRID_SLOT = 'data-bili-filter-slot';
-  function mountReplacement(slot, node, source) {
-    if (source === 'home' || source === 'search') {
-      if (node.parentNode !== slot) slot.append(node);
-    } else if (node.previousElementSibling !== slot) {
-      slot.after(node);
-    }
-  }
-
-  function refill(entries, evaluate, now, reset) {
-    const source = feedSource();
-    const key = location.origin + location.pathname + location.search;
-    if (feed && (feed.key !== key || !source)) {
-      for (const slot of feed.gridSlots) slot.removeAttribute(GRID_SLOT);
-      for (const { node } of feed.cards.values()) node.remove();
-      feed = null;
-    }
-    if (!source) return;
-    if (!state.enabled) {
-      if (!feed) return;
-      for (const slot of feed.gridSlots) slot.removeAttribute(GRID_SLOT);
-      feed.gridSlots.clear();
-      // Keep assignments and unused candidates for the next toggle.
-      for (const [slot, { node }] of feed.cards) {
-        node.remove();
-        if (!slot.isConnected) feed.cards.delete(slot);
-      }
-      return;
-    }
-    const slots = new Set();
-    const used = new Set([SF.parseBvid(location.pathname)]);
-    const selector = { home: '.bili-video-card,.floor-single-card,.bili-live-card',
-      search: '.bili-video-card', popular: '.video-card', related: '.video-page-card-small,.video-card-ad-small' };
-    for (const { card, info, target } of entries) {
-      if (info.bvid) used.add(info.bvid);
-      if (target?.hasAttribute(HIDDEN_ATTR) && card.matches(selector[source])) slots.add(target);
-    }
-    if (!feed && !slots.size) return;
-    if (!feed) {
-      const page = source === 'search' ? Number(new URLSearchParams(location.search).get('page')) || 1 : 1;
-      feed = { key, source, page, cards: new Map(), gridSlots: new Set(), pool: [], misses: 0 };
-    }
-    const batch = feed;
-    if (reset) batch.misses = 0;
-    if (source === 'home' || source === 'search') {
-      for (const slot of batch.gridSlots) {
-        if (!slots.has(slot)) slot.removeAttribute(GRID_SLOT);
-      }
-      batch.gridSlots = new Set(slots);
-    }
-    function allowed(info) {
-      if (!info || used.has(info.bvid)) return false;
-      const sample = evaluate && SF.createVideoSample(info.views, info.publishedAt, now);
-      return !getHideReason(info, sample ? evaluate(sample[1], sample[0]) : null);
-    }
-    for (const [slot, { node, info }] of batch.cards) {
-      if (!slots.has(slot) || !allowed(info)) {
-        node.remove();
-        batch.cards.delete(slot);
-      } else {
-        mountReplacement(slot, node, source);
-        slots.delete(slot);
-        used.add(info.bvid);
-      }
-    }
-    for (const slot of slots) {
-      while (batch.pool.length) {
-        const info = batch.pool.shift();
-        if (!allowed(info)) continue;
-        const node = replacementCard(info, source, now);
-        mountReplacement(slot, node, source);
-        batch.cards.set(slot, { node, info });
-        slots.delete(slot);
-        used.add(info.bvid);
-        batch.misses = 0;
-        break;
-      }
-      if (!batch.pool.length) break;
-    }
-    const exhausted = batch.done || batch.misses >= 3;
-    for (const slot of batch.gridSlots) {
-      const mode = slots.has(slot) ? (exhausted ? '' : 'pending') : 'filled';
-      if (!mode) slot.removeAttribute(GRID_SLOT);
-      else if (slot.getAttribute(GRID_SLOT) !== mode) slot.setAttribute(GRID_SLOT, mode);
-    }
-    if (!slots.size || batch.busy || exhausted || document.hidden) return;
-    batch.busy = true;
-    fetchCandidates(batch).then(items => {
-      if (feed !== batch) return;
-      batch.pool = items.map(candidateInfo).filter(Boolean);
-      batch.misses++;
-    }).catch(() => {
-      batch.done = true;
-    }).finally(() => {
-      window.setTimeout(() => {
-        batch.busy = false;
-        if (feed === batch) scheduleScan(false);
-      }, 600);
-    });
+  // The home feed renders blank skeleton cards while the next batch loads.
+  // Collapse them so blocked items don't leave visible empty boxes. Leave the
+  // carousel shim alone: it reserves the height behind the absolute carousel.
+  function isPlaceholderCard(card) {
+    if (location.hostname !== 'www.bilibili.com' || location.pathname !== '/') return false;
+    if (!card.matches('.bili-video-card, .floor-single-card')) return false;
+    if (card.closest('.recommended-swipe')) return false;
+    // Loaded cards keep a hidden skeleton node, so ignore those.
+    return Boolean(card.querySelector('.bili-video-card__skeleton:not(.hide), .floor-skeleton'));
   }
 
   function scan(full) {
@@ -1423,6 +1157,7 @@
       comboEvaluator = getHeatEvaluator();
     }
 
+    let hidingAny = false;
     if (stateReady) {
       for (const entry of entries) {
         try {
@@ -1434,6 +1169,7 @@
             if (sample) heatScore = comboEvaluator(sample[1], sample[0]);
           }
           const hide = getHideReason(entry.info, heatScore);
+          if (hide) hidingAny = true;
           const newlyHidden = setHidden(
             target,
             hide ? hide.reason : ''
@@ -1446,9 +1182,17 @@
           // Ignore one malformed card and keep scanning the rest of the page.
         }
       }
+
+      for (const card of cards) {
+        if (!(card instanceof HTMLElement)) continue;
+        const placeholder = hidingAny && isPlaceholderCard(card);
+        if (placeholder !== card.hasAttribute(PLACEHOLDER_ATTR)) {
+          if (placeholder) card.setAttribute(PLACEHOLDER_ATTR, '');
+          else card.removeAttribute(PLACEHOLDER_ATTR);
+        }
+      }
     }
 
-    if (stateReady) refill(entries, comboEvaluator, now, full);
     if (typeReports.length > 0) reportTypes(typeReports);
     if (sampleReports.length > 0) reportVideoSamples(sampleReports, now);
   }

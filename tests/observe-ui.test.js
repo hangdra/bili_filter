@@ -6,10 +6,11 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const ROOT = path.join(__dirname, '..');
-const html = fs.readFileSync(path.join(ROOT, 'options.html'), 'utf8');
-const js = fs.readFileSync(path.join(ROOT, 'options.js'), 'utf8');
-const css = fs.readFileSync(path.join(ROOT, 'options.css'), 'utf8');
-const contentJs = fs.readFileSync(path.join(ROOT, 'content.js'), 'utf8');
+const read = (name) => fs.readFileSync(path.join(ROOT, name), 'utf8').replace(/\r\n/g, '\n');
+const html = read('options.html');
+const js = read('options.js');
+const css = read('options.css');
+const contentJs = read('content.js');
 
 test('the observe button is directly left of the refresh% button', () => {
   const headStart = html.indexOf('class="reference-head-aside"');
@@ -94,15 +95,41 @@ test('the observation chart has rotate, zoom, hover and threshold plane wiring',
   assert.match(css, /\.observe-chart canvas\s*\{/);
 });
 
-test('the observation dialog supports fullscreen and single-click BV copy', () => {
+test('the observation dialog supports fullscreen and selectable point click actions', () => {
   assert.ok(js.includes('requestFullscreen'));
   assert.ok(js.includes("document.addEventListener('fullscreenchange'"));
   assert.ok(js.includes('function copyObservationBvid'));
   assert.ok(js.includes('navigator.clipboard.writeText'));
   assert.ok(js.includes('copyObservationTextFallback'));
   assert.ok(js.includes('wasClick'));
+  assert.ok(js.includes('function activateObservationPoint'));
+  assert.ok(js.includes('activateObservationPoint(observe.hoverIndex)'));
+  assert.ok(js.includes('function openObservationVideo'));
+  assert.ok(js.includes("window.open('https://www.bilibili.com/video/' + point.bvid + '/', '_blank', 'noopener')"));
+  const confirmBlock = js.slice(js.indexOf('function openObservationVideo'), js.indexOf('function activateObservationPoint'));
+  assert.ok(confirmBlock.includes('window.confirm('));
   assert.match(css, /\.observe-modal:fullscreen/);
   assert.match(css, /\.observe-fullscreen\s*\{/);
+});
+
+test('the observation point-click dropdown defaults to none and remembers the choice', () => {
+  const titleRow = html.slice(html.indexOf('class="observe-title-row"'), html.indexOf('</div>', html.indexOf('class="observe-title-row"')));
+  const fullscreenAt = titleRow.indexOf('id="comboObserveFullscreen"');
+  const selectAt = titleRow.indexOf('id="comboObservePointAction"');
+  assert.ok(fullscreenAt >= 0 && selectAt > fullscreenAt, 'the dropdown should sit next to the fullscreen button');
+  assert.match(titleRow, /<option value="open">打开视频<\/option>/);
+  assert.match(titleRow, /<option value="copy">复制 BV 号<\/option>/);
+  assert.match(titleRow, /<option value="none" selected>什么都不做<\/option>/);
+  assert.ok(js.includes("OBSERVE_POINT_ACTION_KEY = 'biliFilterObservePointAction'"));
+  assert.ok(js.includes("const OBSERVE_POINT_ACTIONS = ['open', 'copy', 'none']"));
+  assert.ok(js.includes('function normalizeObservationPointAction'));
+  assert.ok(js.includes('function setObservationPointAction'));
+  assert.ok(js.includes("chrome.storage.local.set({ [OBSERVE_POINT_ACTION_KEY]: observe.pointAction })"));
+  assert.ok(js.includes('chrome.storage.local.get(OBSERVE_POINT_ACTION_KEY)'));
+  assert.ok(js.includes("if (changes[OBSERVE_POINT_ACTION_KEY])"));
+  assert.match(css, /\.observe-point-action select\s*\{/);
+  assert.ok(js.includes("if (observe.pointAction === 'open')"));
+  assert.ok(js.includes("else if (observe.pointAction === 'copy')"));
 });
 
 test('axis titles are drawn on the chart canvas rather than outside it', () => {
@@ -140,6 +167,21 @@ test('the chart threshold slider is synced and confirms before leaving with chan
   assert.ok(js.includes("request({ type: 'setComboTopPercent', percent: to })"));
   assert.ok(js.includes("addEventListener('beforeunload'"));
   assert.ok(!js.includes('保留历史热度前待确认：'), 'pending text must not add a layout-shifting summary line');
+});
+
+test('cancelling a pending threshold change discards it and closes the observation dialog', () => {
+  const start = js.indexOf('async function requestCloseObservationModal');
+  const end = js.indexOf('function bindObservationControls', start);
+  const body = js.slice(start, end);
+  const cancel = body.slice(body.indexOf('if (!confirmed)'), body.indexOf('observe.closeBusy = true'));
+  assert.ok(start >= 0 && end > start && cancel.length > 0);
+  assert.ok(body.includes('取消：不保存改动，直接关闭观察数据'));
+  assert.ok(cancel.includes('observe.percentDraft = from;'));
+  assert.ok(cancel.includes('forceCloseObservationModal();'));
+  assert.ok(cancel.includes('showToast('));
+  assert.ok(!cancel.includes('syncObservationPercentControl'));
+  assert.ok(!cancel.includes('refreshObservationData'));
+  assert.ok(!cancel.includes('showObservationCopyStatus'));
 });
 
 test('the threshold plane shows its live blocked/kept percentages near the cut', () => {
